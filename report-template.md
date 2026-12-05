@@ -17,7 +17,7 @@
 
 ## 3. 实验
 
-- 实验环境：待执行时填写（设备 RTX 4060 8GB；实测 Python 3.11.18；当前 `uv sync` 安装的是 `torch 2.15.0+cpu`，`torch.cuda.is_available()` 为 `False`，正式实验前需换装 GPU 版 torch 并记录实际 PyTorch / CUDA 版本）
+- 实验环境：设备 RTX 4060 8GB；Python 3.11.18；dxz 用 `uv sync --extra cu130` 安装 CUDA 版 torch（锁定 `2.14.1+cu130`），lhl 用 `--extra cpu` 安装 CPU 版（`2.15.0+cpu`）。实际版本号与 CUDA 可用性待执行时由 `torch.__version__` / `torch.version.cuda` / `torch.cuda.is_available()` 记录
 - 评价指标：loss、训练吞吐（tokens/s）、峰值显存；按序列长度 `T ∈ {128, 256, 512, 1024}` 画对比曲线
 - 实验分组与设置：两组（softmax baseline / linear attention），每组固定同一 seed 与超参数，仅替换注意力模块；序列长度扫描点 `{128, 256, 512, 1024}`；TODO（数据划分方案待定）
 

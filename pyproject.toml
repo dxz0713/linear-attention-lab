@@ -7,8 +7,33 @@ dependencies = [
     "numpy>=2.0,<3",
     "matplotlib>=3.8",
     "pytest>=8",
-    "torch>=2.5,<3",
 ]
+
+# torch 按硬件选 extra：dxz 用 cu130，lhl 用 cpu
+[project.optional-dependencies]
+cpu = ["torch>=2.5,<3"]
+cu130 = ["torch>=2.5,<3"]
+
+[tool.uv]
+conflicts = [
+    [{ extra = "cpu" }, { extra = "cu130" }],
+]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu130", extra = "cu130" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
 
 [build-system]
 requires = ["hatchling"]

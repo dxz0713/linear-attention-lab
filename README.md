@@ -48,8 +48,9 @@ Katharopoulos 等人提出基于特征映射的线性注意力，将训练阶段
 ## 环境依赖
 
 - Python >= 3.11
-- 运行依赖：`pytest`、`numpy`、`torch`、`matplotlib`
+- 运行依赖：`pytest`、`numpy`、`matplotlib`；`torch` 按硬件选 extra（见下方运行命令）
 - 包管理：`uv`（用于依赖解析与虚拟环境）
+- 同一份 `uv.lock` 锁定两套 torch：CPU 版（`2.15.0+cpu`）与 CUDA 13.0 版（`2.14.1+cu130`），按机器选择，无需维护多个 lock 文件
 
 ## 项目结构
 
@@ -78,15 +79,18 @@ linear-attention/
 
 ## 运行命令
 
+按机器选择 torch 后端（`cpu` 与 `cu130` 互斥，不可同时启用）：
+
 ```bash
-# 安装依赖并生成 uv.lock
-uv sync
+# dxz（本机 RTX 4060，CUDA 13.0）：首次会下载约 2-3GB
+uv sync --extra cu130
+uv run --extra cu130 pytest -q
+uv run --extra cu130 python train.py --help
 
-# 运行 smoke 测试（应至少 1 passed）
-uv run pytest -q
-
-# 训练入口（占位，逻辑待实现）
-uv run python train.py --help
+# lhl（无独显，CPU 版）：安装快，写实现与单测足够
+uv sync --extra cpu
+uv run --extra cpu pytest -q
+uv run --extra cpu python train.py --help
 ```
 
 ## 实验计划
@@ -112,7 +116,7 @@ uv run python train.py --help
 | 序列长度 | `T ∈ {128, 256, 512, 1024}` |
 | 评价指标 | loss、训练吞吐（tokens/s）、峰值显存；按序列长度画对比曲线 |
 
-> **环境阻塞项（TODO）**：当前 `uv sync` 解析到 `torch 2.15.0+cpu`，`torch.cuda.is_available()` 为 `False`，无法调用 RTX 4060。正式实验前需安装与 CUDA 匹配的 GPU 版 torch，并在报告中记录实际 PyTorch / CUDA 版本。
+> **torch 后端**：dxz 用 `uv sync --extra cu130` 获得 CUDA 版 torch（`2.14.1+cu130`，可调用 RTX 4060），lhl 用 `--extra cpu` 获得 CPU 版（`2.15.0+cpu`）。实际 PyTorch / CUDA 版本以执行时 `torch.__version__` 与 `torch.version.cuda` 为准，记入实验报告。
 
 > 数据划分待定（TODO）：lab8 数据管道无 train/val 切分（全量语料 repeat 20 次），需确定本项目是否沿用。
 
