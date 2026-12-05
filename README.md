@@ -61,6 +61,9 @@ linear-attention/
 ├── report-template.md      # 实验报告模板
 ├── train.py                # 命令行入口（占位）
 ├── .gitignore
+├── docs/
+│   ├── team-workflow.svg       # 实验流程与分工示意图
+│   └── experiment-flow.svg     # 对照实验操作流程图
 ├── src/
 │   ├── __init__.py
 │   ├── attention.py        # 线性注意力核心实现（TODO）
@@ -88,6 +91,10 @@ uv run python train.py --help
 
 ## 实验计划
 
+对照实验流程：固定控制变量 → 两种注意力各自扫描序列长度 → 按相同长度配对比较 → 分析复杂度与质量的权衡。
+
+![对照实验操作流程图](docs/experiment-flow.svg)
+
 1. 论文精读与公式整理，明确特征映射与因果实现细节。
 2. 线性注意力核心实现与数值一致性单元测试。
 3. baseline 与 linear 模型的可运行版本。
@@ -106,6 +113,8 @@ uv run python train.py --help
 ## 组员与分工
 
 组员：lhl、dxz（共 2 人）。分工依据《实验方案.md》的四类模块（核心实现 / 集成训练 / 实验分析 / 文档仓库）与硬件条件：正式对照实验在 dxz 的 RTX 4060（8GB）上完成，无独显成员负责实现、单测、CPU smoke 与文档复核。以下为建议方案，待双方确认后可调整（TODO：待确认）。
+
+![实验流程与分工示意图](docs/team-workflow.svg)
 
 | 组员 | 主责模块 | 具体职责 | 环境 |
 | --- | --- | --- | --- |
