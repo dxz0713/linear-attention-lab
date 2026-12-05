@@ -1,0 +1,22 @@
+[project]
+name = "linear-attention-lab"
+version = "0.1.0"
+description = "Linear Attention component reproduction (Katharopoulos et al., ICML 2020)"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0,<3",
+    "matplotlib>=3.8",
+    "pytest>=8",
+    "torch>=2.5,<3",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

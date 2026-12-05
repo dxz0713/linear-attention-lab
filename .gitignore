@@ -1,0 +1,18 @@
+# 虚拟环境
+.venv/
+venv/
+
+# Python 缓存
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 模型权重 / 压缩包
+*.pt
+*.zip
+
+# 实验产物与数据缓存
+outputs/
+data/cache/
+data/*.cache
+*.cache
