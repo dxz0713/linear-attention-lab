@@ -13,8 +13,8 @@
 
 ## 背景
 
-标准自注意力的计算与显存开销随序列长度呈平方增长（`O(n²)`），限制了长上下文场景的效率。
-Katharopoulos 等人提出基于特征映射的线性注意力，将训练阶段的注意力计算降至线性复杂度 `O(n)`，
+标准自注意力的计算与显存开销随序列长度呈平方增长（$O(n^2)$），限制了长上下文场景的效率。
+Katharopoulos 等人提出基于特征映射的线性注意力，将训练阶段的注意力计算降至线性复杂度 $O(n)$，
 并使自回归推理具备 RNN 式的逐步状态更新形式。
 
 本课程大作业以"复现论文组件"为主题，本项目选择 Linear Attention 作为复现对象。
@@ -22,8 +22,26 @@ Katharopoulos 等人提出基于特征映射的线性注意力，将训练阶段
 
 ## 方法概述
 
-- **Baseline**：标准 softmax 注意力 `softmax(QKᵀ/√d)V`，作为对照。
-- **线性注意力**：以特征映射 `φ` 替代 softmax 与 `QKᵀ`，写为 `φ(Q)(φ(K)ᵀV)`；因果版本通过前缀累积和实现。
+- **Baseline（与课程实验 lab8 对齐）**：标准 softmax 注意力
+
+  $$
+  \mathrm{Attention}(Q,K,V) = \mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right)V
+  $$
+
+  与 lab8 的 `scaled_dot_product_attention` / `MultiHeadSelfAttention` 保持一致：输入布局 `(N, H, T, d_k)`、缩放因子 $\sqrt{d_k}$、布尔掩码语义（True 表示可见）、被完全掩码的 query 输出严格为零、联合 QKV 投影与无 bias 的 `out_proj`。TODO：baseline 实现完成后与 lab8 逐项核对数值一致性。
+
+- **线性注意力**：以特征映射 $\phi(\cdot)$ 替代 softmax 与 $QK^\top$，非因果形式为
+
+  $$
+  \mathrm{LinearAttention}(Q,K,V) = \phi(Q)\bigl(\phi(K)^\top V\bigr)
+  $$
+
+  因果版本通过前缀累积和实现，第 $i$ 个位置的输出为
+
+  $$
+  y_i = \frac{\phi(q_i)\sum_{j=1}^{i}\phi(k_j)^\top v_j}{\phi(q_i)\sum_{j=1}^{i}\phi(k_j)}
+  $$
+
 - **对照方式**：保持模型结构、训练数据、超参数与随机种子一致，仅替换注意力模块；在多个序列长度下比较损失、吞吐、显存与生成表现。
 - 详细范围与风险见 Program 根目录下的《实验方案.md》（讨论初稿）。
 
@@ -32,6 +50,28 @@ Katharopoulos 等人提出基于特征映射的线性注意力，将训练阶段
 - Python >= 3.11
 - 运行依赖：`pytest`、`numpy`、`torch`、`matplotlib`
 - 包管理：`uv`（用于依赖解析与虚拟环境）
+
+## 项目结构
+
+```text
+linear-attention/
+├── pyproject.toml          # 项目元数据与依赖声明
+├── uv.lock                 # uv 依赖锁定文件
+├── README.md               # 项目说明
+├── report-template.md      # 实验报告模板
+├── train.py                # 命令行入口（占位）
+├── .gitignore
+├── src/
+│   ├── __init__.py
+│   ├── attention.py        # 线性注意力核心实现（TODO）
+│   ├── models.py           # 模型集成（TODO）
+│   ├── data.py             # 数据管道（TODO）
+│   └── training.py         # 训练循环（TODO）
+└── tests/
+    └── test_smoke.py       # 冒烟测试
+```
+
+`.venv/`、`.git/`、`.pytest_cache/` 等为本地生成目录，已由 `.gitignore` 忽略，不纳入版本控制。
 
 ## 运行命令
 
@@ -60,6 +100,7 @@ uv run python train.py --help
 ## 参考资料
 
 - Katharopoulos et al., *Transformers are RNNs: Fast Autoregressive Transformers with Linear Attention*, ICML 2020. <https://arxiv.org/abs/2006.16236>
+- 大模型技术基础课程实验 lab8（课程实验材料，本地路径 `Lab/lab8`）：本项目 baseline softmax 注意力的实现参考，见 `Lab/lab8/src/attention.py`。
 - 更多参考资料待补充（TODO）。
 
 ## 组员与分工
