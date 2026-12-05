@@ -13,13 +13,13 @@
 - 标准 softmax 注意力（baseline）：TODO（公式与实现位置）
 - 线性注意力：TODO（特征映射 φ、因果累积、归一化分母）
 - 模型与数据：TODO
-- 对照设置：TODO（设备、随机种子、超参数、数据划分）
+- 对照设置：设备为本机 RTX 4060（8GB）；随机种子 42；超参数沿用 lab8 默认值（`d_model=64`、`num_heads=4`、`num_layers=2`、`d_ff=128`、`dropout=0.1`、`lr=3e-3`、`batch_size=16`、`epochs=20`）；数据划分 TODO（lab8 无 train/val 切分，本项目是否沿用待定）
 
 ## 3. 实验
 
-- 实验环境：TODO（设备、PyTorch / CUDA 版本、Python 版本）
-- 评价指标：TODO（损失 / 准确率、吞吐、显存、生成质量等）
-- 实验分组与设置：TODO
+- 实验环境：待执行时填写（设备 RTX 4060 8GB；实测 Python 3.11.18；当前 `uv sync` 安装的是 `torch 2.15.0+cpu`，`torch.cuda.is_available()` 为 `False`，正式实验前需换装 GPU 版 torch 并记录实际 PyTorch / CUDA 版本）
+- 评价指标：loss、训练吞吐（tokens/s）、峰值显存；按序列长度 `T ∈ {128, 256, 512, 1024}` 画对比曲线
+- 实验分组与设置：两组（softmax baseline / linear attention），每组固定同一 seed 与超参数，仅替换注意力模块；序列长度扫描点 `{128, 256, 512, 1024}`；TODO（数据划分方案待定）
 
 ## 4. 结果
 

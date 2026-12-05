@@ -102,7 +102,19 @@ uv run python train.py --help
 5. 指标统计（吞吐、显存、损失/准确率）与曲线可视化。
 6. 实验报告整理与结果复核。
 
-> 实验设备已确定：本机 NVIDIA GeForce RTX 4060 Laptop GPU（8GB），正式对照实验统一在此设备完成。随机种子、数据划分与超参数等待开始实验前补充（TODO）。
+### 实验配置（实验开始前已锁定）
+
+| 配置项 | 取值 |
+| --- | --- |
+| 设备 | 本机 NVIDIA GeForce RTX 4060 Laptop GPU（8GB），正式对照实验统一在此设备完成 |
+| 随机种子 | 42（baseline 与 linear 一致，每组实验固定） |
+| 超参数 | `d_model=64`、`num_heads=4`、`num_layers=2`、`d_ff=128`、`dropout=0.1`、`lr=3e-3`、`batch_size=16`、`epochs=20`（沿用 lab8 默认值） |
+| 序列长度 | `T ∈ {128, 256, 512, 1024}` |
+| 评价指标 | loss、训练吞吐（tokens/s）、峰值显存；按序列长度画对比曲线 |
+
+> **环境阻塞项（TODO）**：当前 `uv sync` 解析到 `torch 2.15.0+cpu`，`torch.cuda.is_available()` 为 `False`，无法调用 RTX 4060。正式实验前需安装与 CUDA 匹配的 GPU 版 torch，并在报告中记录实际 PyTorch / CUDA 版本。
+
+> 数据划分待定（TODO）：lab8 数据管道无 train/val 切分（全量语料 repeat 20 次），需确定本项目是否沿用。
 
 ## 参考资料
 
