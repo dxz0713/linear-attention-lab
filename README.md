@@ -68,8 +68,8 @@ uv run python train.py --help
 
 | 组员 | 主责模块 | 具体职责 | 环境 |
 | --- | --- | --- | --- |
-| lhl | 模块 A：核心实现 + 数值单测<br>模块 D：文档与报告 | 论文精读与公式整理；`src/attention.py` 线性注意力（非因果 + 因果 + padding 掩码）实现；数值一致性单元测试；README / 实验报告撰写与引用整理 | CPU（无独显），负责 CPU smoke |
-| dxz | 模块 B：集成训练 + checkpoint<br>模块 C：对照实验 + 可视化 | `src/models.py` / `src/data.py` / `src/training.py` 集成与训练脚本；baseline 与 linear 模型统一接口；序列长度对照、计时/显存统计、曲线与样例输出；正式 GPU 实验执行 | RTX 4060（8GB），正式对照实验机器 |
+| lhl | 模块 A：核心实现 + 数值单测；模块 D：文档与报告 | 论文精读与公式整理；`src/attention.py` 线性注意力（非因果 + 因果 + padding 掩码）实现；数值一致性单元测试；README / 实验报告撰写与引用整理 | CPU（无独显），负责 CPU smoke |
+| dxz | 模块 B：集成训练 + checkpoint；模块 C：对照实验 + 可视化 | `src/models.py` / `src/data.py` / `src/training.py` 集成与训练脚本；baseline 与 linear 模型统一接口；序列长度对照、计时/显存统计、曲线与样例输出；正式 GPU 实验执行 | RTX 4060（8GB），正式对照实验机器 |
 
 **协作规则**
 
