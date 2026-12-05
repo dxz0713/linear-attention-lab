@@ -100,7 +100,7 @@ uv run python train.py --help
 ## 参考资料
 
 - Katharopoulos et al., *Transformers are RNNs: Fast Autoregressive Transformers with Linear Attention*, ICML 2020. <https://arxiv.org/abs/2006.16236>
-- 大模型技术基础课程实验 lab8（课程实验材料，本地路径 `Lab/lab8`）：本项目 baseline softmax 注意力的实现参考，见 `Lab/lab8/src/attention.py`。
+- 大模型技术基础课程实验 lab8：本项目 baseline softmax 注意力的实现参考。 <https://selearning.nju.edu.cn/mod/assign/view.php?id=5982>
 - 更多参考资料待补充（TODO）。
 
 ## 组员与分工
