@@ -95,7 +95,32 @@ uv run --frozen --extra cpu python train.py --help
 - 单 token、自身可见、非因果交叉注意力、不同 value 维度、非连续输入。
 - 四种浮点 dtype、CPU autocast、极端特征、分母下界的输出和梯度、非法形状与配置的报错。
 - T=128、256、512、1024，H=4、D=Dv=16 的 CPU 前后向有限值 smoke；此项不构成训练性能或模型质量实验。
+- 多随机种子、float32、T=129、默认块大小 64，检查两个块边界附近 padding 的全序列输出与 Q/K/V 梯度。
+- 真实联合 QKV 投影、多头拆分与合并、无 bias 输出投影的接入；对照稠密核的参数梯度和一次 SGD 更新。
+- 计划中最大核形状 `(16,4,1024,16)` 的非因果/因果 CPU 前后向，输出与梯度均为有限值。
 
-执行结果：`70 passed`，`git diff --check` 通过。训练入口的 `--help` 已通过检查。
+交接复查结果：`80 passed, 6 skipped`。6 项为新增的 CUDA 条件测试，当前 CPU 环境不能执行，已明确跳过。`git diff --check` 通过。训练入口的 `--help` 已通过检查。
 
 GPU、真实训练数据、loss 曲线、tokens/s 与峰值显存均尚未验证，不填写实验结果。`train.py` 当前仍为参数解析骨架。
+
+## 交接验收
+
+模块 A 的 CPU 正确性与投影层接入检查已通过，可以交给 dxz 继续模块 B。函数签名、布尔掩码含义及归一化约定以本文与 `src/attention.py` 为准；无需 CUDA 扩展或额外库。
+
+dxz 在 RTX 4060 上拉取 main 后，先安装仓库锁定的 GPU 依赖并检查 CUDA 可用性：
+
+```powershell
+uv sync --frozen --extra cu130
+uv run --frozen --extra cu130 python -c "import torch; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available(), 'CUDA is unavailable'; print(torch.cuda.get_device_name(0))"
+```
+
+CUDA 可用性检查通过后，运行：
+
+```powershell
+uv run --frozen --extra cu130 pytest -q -m cuda -rs
+uv run --frozen --extra cu130 pytest -q -rs
+```
+
+GPU 条件测试直接在 CUDA 上执行，覆盖 float32、float16、bfloat16，非因果与跨块因果计算、padding、autocast，以及对照 float64 稠密核的输出与梯度。支持这些 dtype 的设备应执行全部 6 项 CUDA 测试；若 CUDA 测试全部跳过，GPU 尚未验收，不能将 CPU 测试通过当作 GPU 验证。
+
+正式模型还需由模块 B 验证：统一 baseline/linear 接口、loss 中忽略 padding、位置编码、数据划分、checkpoint 与生成接口。这里的投影测试只证明注意力核可以接入可训练参数，未验证完整 TinyGPT 或正式训练收敛。

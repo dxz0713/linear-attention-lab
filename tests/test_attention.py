@@ -1,5 +1,7 @@
 """用独立的 O(T²) 核注意力参考实现检查前向、梯度和可见性。"""
 
+import copy
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -20,7 +22,7 @@ def dense_reference(q, k, v, *, causal=False, key_mask=None, query_mask=None, ep
     # 只用于小规模正确性测试：显式构造核矩阵，再逐行归一化。
     scores = (F.elu(q) + 1) @ (F.elu(k) + 1).transpose(-2, -1)
     if causal:
-        visible = torch.ones(q.shape[2], k.shape[2], dtype=torch.bool).tril()
+        visible = torch.ones(q.shape[2], k.shape[2], dtype=torch.bool, device=q.device).tril()
         scores = scores.masked_fill(~visible, 0)
     if key_mask is not None:
         scores = scores.masked_fill(~key_mask[:, None, None, :], 0)
@@ -244,3 +246,110 @@ def test_eps_must_be_representable_in_accumulation_dtype(eps):
         linear_attention(*make_inputs(dtype=torch.float32), eps=eps)
     # 同一 eps 在 float64 中可表示，不应被全局硬编码为无效。
     assert torch.isfinite(linear_attention(*make_inputs(), eps=eps)).all()
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("seed", [0, 13, 42])
+def test_float32_outputs_and_gradients_across_default_chunk_boundaries(causal, seed):
+    generator = torch.Generator().manual_seed(seed)
+    inputs = tuple(
+        torch.randn(shape, generator=generator, requires_grad=True)
+        for shape in ((2, 4, 129, 16), (2, 4, 129, 16), (2, 4, 129, 11))
+    )
+    mask = torch.rand(2, 129, generator=generator) > 0.25
+    # 在默认块边界两侧插入 padding，并保留一个全空前缀。
+    mask[0, :5] = False
+    mask[:, 63:66] = False
+    actual = linear_attention(*inputs, causal=causal, key_mask=mask, query_mask=mask)
+    reference_inputs = tuple(x.detach().double().requires_grad_() for x in inputs)
+    expected = dense_reference(*reference_inputs, causal=causal, key_mask=mask, query_mask=mask)
+    torch.testing.assert_close(actual.double(), expected, rtol=2e-5, atol=2e-6)
+    upstream = torch.randn(actual.shape, generator=generator)
+    actual_grads = torch.autograd.grad(actual, inputs, upstream)
+    expected_grads = torch.autograd.grad(expected, reference_inputs, upstream.double())
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        torch.testing.assert_close(actual_grad.double(), expected_grad, rtol=3e-5, atol=3e-6)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_qkv_projection_and_optimizer_step_match_dense_reference(causal):
+    # 仅做核的集成验收，不替代模块 B 的正式模型实现。
+    with torch.random.fork_rng():
+        torch.manual_seed(42)
+        actual_layers = torch.nn.ModuleList([
+            torch.nn.Linear(64, 3 * 64),
+            torch.nn.Linear(64, 64, bias=False),
+        ])
+    reference_layers = copy.deepcopy(actual_layers)
+    generator = torch.Generator().manual_seed(42)
+    x = torch.randn(2, 129, 64, generator=generator)
+    target = torch.randn(x.shape, generator=generator)
+    valid = torch.arange(129)[None, :] < torch.tensor([90, 129])[:, None]
+
+    def forward(layers, attention):
+        # 联合 QKV 投影 -> 多头非连续视图 -> 核 -> 合并多头 -> 输出投影。
+        q, k, v = layers[0](x).reshape(2, 129, 3, 4, 16).permute(2, 0, 3, 1, 4).unbind(0)
+        y = attention(q, k, v, causal=causal, key_mask=valid, query_mask=valid)
+        return layers[1](y.transpose(1, 2).reshape(2, 129, 64))
+
+    actual = forward(actual_layers, linear_attention)
+    expected = forward(reference_layers, dense_reference)
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+    assert torch.count_nonzero(actual[0, 90:]) == 0
+    actual_loss = (actual - target).square().masked_fill(~valid[:, :, None], 0).sum() / valid.sum()
+    expected_loss = (expected - target).square().masked_fill(~valid[:, :, None], 0).sum() / valid.sum()
+    actual_loss.backward()
+    expected_loss.backward()
+    for a, b in zip(actual_layers.parameters(), reference_layers.parameters()):
+        assert a.grad is not None and torch.isfinite(a.grad).all()
+        assert torch.count_nonzero(a.grad) > 0
+        torch.testing.assert_close(a.grad, b.grad, rtol=3e-5, atol=3e-6)
+    torch.optim.SGD(actual_layers.parameters(), lr=3e-3).step()
+    torch.optim.SGD(reference_layers.parameters(), lr=3e-3).step()
+    for a, b in zip(actual_layers.parameters(), reference_layers.parameters()):
+        torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_maximum_planned_attention_shape(causal):
+    # README 中 batch_size=16, H=4, T=1024, D=64/4 的真实核形状。
+    generator = torch.Generator().manual_seed(42)
+    inputs = tuple(
+        torch.randn(16, 4, 1024, 16, generator=generator, requires_grad=True)
+        for _ in range(3)
+    )
+    out = linear_attention(*inputs, causal=causal)
+    assert out.shape == inputs[0].shape and torch.isfinite(out).all()
+    for grad in torch.autograd.grad(out.square().mean(), inputs):
+        assert torch.isfinite(grad).all() and torch.count_nonzero(grad) > 0
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA-enabled PyTorch and GPU")
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_cuda_outputs_and_gradients_match_dense_reference(causal, dtype):
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("GPU does not support bfloat16")
+    generator = torch.Generator().manual_seed(42)
+    inputs = tuple(
+        torch.randn(2, 4, 65, 16, generator=generator).to(device="cuda", dtype=dtype).requires_grad_()
+        for _ in range(3)
+    )
+    key_mask = (torch.rand(2, 65, generator=generator) > 0.25).cuda()
+    key_mask[0, :4] = False
+    query_mask = key_mask.clone()
+    query_mask[1, 7] = False
+    with torch.autocast("cuda", dtype=dtype if dtype != torch.float32 else torch.float16):
+        actual = linear_attention(*inputs, causal=causal, key_mask=key_mask, query_mask=query_mask)
+    assert actual.is_cuda and actual.dtype == dtype
+    reference_inputs = tuple(x.detach().double().requires_grad_() for x in inputs)
+    expected = dense_reference(*reference_inputs, causal=causal, key_mask=key_mask, query_mask=query_mask)
+    tolerance = {torch.float32: 3e-5, torch.float16: 3e-3, torch.bfloat16: 3e-2}[dtype]
+    torch.testing.assert_close(actual.double(), expected, rtol=tolerance, atol=tolerance)
+    upstream = torch.randn(actual.shape, generator=generator).to(device="cuda", dtype=dtype)
+    actual_grads = torch.autograd.grad(actual, inputs, upstream)
+    expected_grads = torch.autograd.grad(expected, reference_inputs, upstream.double())
+    for a, b in zip(actual_grads, expected_grads):
+        assert torch.isfinite(a).all()
+        torch.testing.assert_close(a.double(), b, rtol=tolerance, atol=tolerance)
