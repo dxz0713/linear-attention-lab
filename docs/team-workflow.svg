@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 500" width="100%" role="img" style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">
   <title>Linear Attention 项目实验流程与分工示意图</title>
-  <desc>从准备阶段开始，两人并行实现核心注意力与 baseline 训练脚本，汇合到统一对照实验，再经过结果可视化，最终交付报告与 README</desc>
+  <desc>准备后按职责完成核心注意力与 baseline 训练脚本，汇合到统一对照实验，再经过结果可视化，最终交付报告与 README；main 上按小步提交同步，lhl 先完成模块 A</desc>
   <defs>
     <marker id="arrowhead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M2 1L8 5L2 9" fill="none" stroke="#57606a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>

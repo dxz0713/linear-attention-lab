@@ -9,7 +9,7 @@
 ## 方向
 
 复现论文提出的 Transformer 组件：**Linear Attention（线性注意力）**。
-当前阶段为项目初始化，仅搭建可运行骨架，核心算法尚未实现。
+当前已完成模块 A：线性注意力核心与数值单测，CPU 验证通过。模型集成、训练与正式 GPU 对照实验尚未完成。
 
 ## 背景
 
@@ -33,14 +33,16 @@ Katharopoulos 等人提出基于特征映射的线性注意力，将训练阶段
 - **线性注意力**：以特征映射 $\phi(\cdot)$ 替代 softmax 与 $QK^\top$，非因果形式为
 
   $$
-  \mathrm{LinearAttention}(Q,K,V) = \phi(Q)\bigl(\phi(K)^\top V\bigr)
+  \mathrm{LinearAttention}(Q,K,V)_i = \frac{\phi(q_i)^\top \sum_j \phi(k_j)v_j^\top}{\phi(q_i)^\top \sum_j \phi(k_j)}
   $$
 
   因果版本通过前缀累积和实现，第 $i$ 个位置的输出为
 
   $$
-  y_i = \frac{\phi(q_i)\sum_{j=1}^{i}\phi(k_j)^\top v_j}{\phi(q_i)\sum_{j=1}^{i}\phi(k_j)}
+  y_i = \frac{\phi(q_i)^\top\sum_{j=1}^{i}\phi(k_j)v_j^\top}{\phi(q_i)^\top\sum_{j=1}^{i}\phi(k_j)}
   $$
+
+  核心采用论文 §3.2–3.3 的 $\phi(x)=\mathrm{ELU}(x)+1$，分母用 `clamp_min(eps)` 稳定化。实现接口、测试范围和内存限制见[模块 A 方法与交接说明](docs/linear-attention.md)。数值一致性针对同一核的朴素实现，softmax 作为后续质量与性能对照。
 
 - **对照方式**：保持模型结构、训练数据、超参数与随机种子一致，仅替换注意力模块；在多个序列长度下比较损失、吞吐、显存与生成表现。
 - 详细范围与风险见本仓库的[《实验方案.md》](实验方案.md)（保留讨论初稿）；当前分工与协作约定见下文。
@@ -65,15 +67,16 @@ linear-attention/
 ├── .gitignore
 ├── docs/
 │   ├── team-workflow.svg       # 实验流程与分工示意图
-│   └── experiment-flow.svg     # 对照实验操作流程图
+│   ├── experiment-flow.svg     # 对照实验操作流程图
+│   └── linear-attention.md    # 模块 A 方法、接口、验证与交接
 ├── src/
 │   ├── __init__.py
-│   ├── attention.py        # 线性注意力核心实现（TODO）
+│   ├── attention.py        # 线性注意力核心（已完成）
 │   ├── models.py           # 模型集成（TODO）
 │   ├── data.py             # 数据管道（TODO）
 │   └── training.py         # 训练循环（TODO）
 └── tests/
-    └── test_smoke.py       # 冒烟测试
+    └── test_attention.py   # 核注意力数值、梯度、因果性与 CPU smoke
 ```
 
 `.venv/`、`.git/`、`.pytest_cache/` 等为本地生成目录，已由 `.gitignore` 忽略，不纳入版本控制。
@@ -93,6 +96,8 @@ uv sync --extra cpu
 uv run --extra cpu pytest -q
 uv run --extra cpu python train.py --help
 ```
+
+`pytest` 已覆盖核心算法；`train.py` 当前仅能解析参数，尚不能执行训练。模块 A 的 CPU 验证记录见[交接说明](docs/linear-attention.md#验证记录)。
 
 ## 实验计划
 
