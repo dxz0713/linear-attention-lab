@@ -24,6 +24,7 @@ from src.experiment import (
     plot_results,
     run_experiment,
     validate_lengths,
+    write_multiseed_summary,
     write_summary,
 )
 from src.training import (
@@ -57,6 +58,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--plot-only", action="store_true",
                         help="不训练，只根据已有 metrics.json / history.json 重画汇总与曲线")
     parser.add_argument("--corpus", type=str, default=DEFAULT_CORPUS, help="语料文件路径")
+    parser.add_argument("--multiseed-dirs", type=str, nargs="+", default=None,
+                        help="只做多 seed 汇总：给出每个 seed 的实验输出目录，"
+                             "写 summary_multiseed.csv（均值±标准差）")
+    parser.add_argument("--multiseed-csv", type=str, default=None,
+                        help="summary_multiseed.csv 的输出路径（默认 <第一个目录>/summary_multiseed.csv）")
     # 固定超参数（README 锁定的默认值）；暴露为参数只为 smoke / 测试用小模型。
     parser.add_argument("--d-model", type=int, default=DEFAULT_HYPERPARAMS["d_model"])
     parser.add_argument("--num-heads", type=int, default=DEFAULT_HYPERPARAMS["num_heads"])
@@ -94,12 +100,17 @@ def hyperparams(args: argparse.Namespace) -> dict:
 
 
 def main(argv: list[str] | None = None) -> list[dict]:
-    """运行对照矩阵（或仅重画图），返回每组运行的 metrics 列表（按运行顺序）；可被测试直接调用。"""
+    """运行对照矩阵（或仅重画图 / 仅做多 seed 汇总），返回每组运行的 metrics 列表；可被测试直接调用。"""
 
     args = parse_args(argv)
     validate_args(args)
+    if args.multiseed_dirs:
+        path = Path(args.multiseed_csv or (Path(args.multiseed_dirs[0]) / "summary_multiseed.csv"))
+        written = write_multiseed_summary(args.multiseed_dirs, path)
+        print(f"multiseed summary -> {written}")
+        return []
     if args.plot_only:
-        # 自动发现 output_dir 下所有带 metrics.json 的运行；--lengths 只做过滤。
+        # 自动发现 output_dir 下所有带 metrics.json 的运行；--lengths 只做过滤；smoke 默认排除。
         results = load_results(args.output_dir, lengths=args.lengths)
         write_summary(results, args.output_dir)
         plot_results(results, args.output_dir)

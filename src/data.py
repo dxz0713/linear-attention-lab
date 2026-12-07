@@ -1,20 +1,20 @@
 """数据管道：确定性分词、词表、句子级划分与定长 token 块打包。
 
 数据划分方案（对照实验前已锁定）：
-  1. 语料为 `data/tiny_corpus.txt`（与课程实验 lab8 同一文件，40 行句子）。
+  1. 正式语料为 `data/formal_corpus.txt`（Tiny Shakespeare，40 000 行，来源与许可证见 README）；
+     `data/tiny_corpus.txt`（lab8 的 40 句）保留给 smoke 与 baseline 对齐复验。
   2. 词表在**全部**句子上构建，视为固定分词器；特殊 token 顺序为
      ``[PAD] [UNK] [CLS] [SEP] [MASK] <bos> <eos>``，常规 token 按 (频次降序, 字典序) 排列。
   3. **句子级划分先于任何 repeat**：用 ``torch.Generator().manual_seed(seed)`` 生成确定性
      随机排列，按 80/20 划分为训练句 / 验证句；验证句子绝不出现在训练块中，
      避免 repeat 后再划分造成的训练/验证泄漏。
   4. 每句按 lab8 GPT 约定编码为 ``[<bos>, *tokens, <eos>]``，按句子顺序拼接成 token 流。
-  5. 对每个划分，把句子流整体重复 R 次（``R = ceil(目标块数 * T // 每轮 token 数)``），
+  5. 对每个划分，把句子流重复 R 次（``R = ceil(目标块数 * T // 每轮 token 数)``），
      拼接后截断为固定长度 T 的块，丢弃末尾不足一块的余料。块内无 padding。
      训练集固定 128 块（= 8 个 batch × 16），验证集固定 16 块；smoke 模式取语料前 8 句，
      块数缩小为 32 / 8。
-
-已知局限（不要在报告中掩盖）：验证集只有 8 句、靠 repeat 填充，长 T 的验证块内含大量重复内容，
-验证 loss 只是一个弱泛化指标，不能等同于真实 held-out 困惑度。
+  6. **正式实验要求 R == 1**（``require_unique_blocks=True``）：验证块里不能再出现为了凑满块数
+     而重复的文本。语料不够大时直接报错，不静默降级；smoke 模式允许 R > 1。
 """
 
 from __future__ import annotations
@@ -38,8 +38,10 @@ __all__ = [
     "gpt_inputs_and_labels",
     "load_corpus",
     "pack_blocks",
+    "repeat_count",
     "simple_tokenize",
     "split_sentences",
+    "token_count",
 ]
 
 SPECIAL_TOKENS = ("[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "<bos>", "<eos>")
@@ -185,13 +187,35 @@ def encode_sentences(sentences: Sequence[str], vocab: Vocabulary) -> list[list[i
     return [vocab.encode(sentence, add_gpt_special_tokens=True) for sentence in sentences]
 
 
+def token_count(sentence_ids: Sequence[Sequence[int]]) -> int:
+    """一个划分的句子 ID 流长度（token 数，含句子边界特殊 token）。"""
+
+    return sum(len(ids) for ids in sentence_ids)
+
+
+def repeat_count(sentence_ids: Sequence[Sequence[int]], block_length: int, num_blocks: int) -> int:
+    """把该句子流填满 ``num_blocks`` 个长度为 ``block_length`` 的块所需的重复次数 R。"""
+
+    total = token_count(sentence_ids)
+    if total <= 0:
+        raise ValueError("cannot pack an empty token stream")
+    return math.ceil(num_blocks * block_length / total)
+
+
 def pack_blocks(
-    sentence_ids: Sequence[Sequence[int]], block_length: int, num_blocks: int
+    sentence_ids: Sequence[Sequence[int]],
+    block_length: int,
+    num_blocks: int,
+    *,
+    allow_repeat: bool = True,
 ) -> Tensor:
     """把句子 ID 流整体重复后切成 ``(num_blocks, block_length)`` 的 long 张量。
 
     重复次数 ``R = ceil(num_blocks * block_length // 每轮 token 数)``；不足一块的余料被丢弃，
     因此块内没有 padding，块边界可能落在句子中间。
+
+    ``allow_repeat=False`` 时要求 R == 1：正式实验不应靠重复同一批句子凑满块数，
+    否则验证块里会再出现重复文本，验证 loss 又会变成记忆度指标。语料不足时直接报错。
     """
 
     if isinstance(block_length, bool) or not isinstance(block_length, int) or block_length <= 0:
@@ -203,19 +227,30 @@ def pack_blocks(
         raise ValueError("cannot pack an empty token stream")
     target = num_blocks * block_length
     repeats = math.ceil(target / len(stream))
+    if repeats != 1 and not allow_repeat:
+        raise ValueError(
+            f"formal runs require repeats == 1, but a {len(stream)}-token stream must be repeated "
+            f"{repeats}x to fill {num_blocks} blocks of {block_length} ({target} tokens); "
+            "use a larger corpus, shorter blocks or fewer blocks (smoke runs may repeat)"
+        )
     tokens = (stream * repeats)[:target]
     return torch.tensor(tokens, dtype=torch.long).reshape(num_blocks, block_length)
 
 
 @dataclass(frozen=True, eq=False)
 class DatasetBundle:
-    """一次数据构建的全部产物。"""
+    """一次数据构建的全部产物。
+
+    ``train_repeats`` / ``val_repeats`` 记录两个划分各自的重复次数；正式实验要求两者都为 1。
+    """
 
     train_blocks: Tensor  # (train_num_blocks, T) long
     val_blocks: Tensor  # (val_num_blocks, T) long
     vocab: Vocabulary
     train_sentences: tuple[str, ...]
     val_sentences: tuple[str, ...]
+    train_repeats: int = 1
+    val_repeats: int = 1
 
 
 def build_dataset(
@@ -223,12 +258,15 @@ def build_dataset(
     max_length: int,
     seed: int = 42,
     smoke: bool = False,
+    *,
+    require_unique_blocks: bool = False,
 ) -> DatasetBundle:
     """构建训练/验证 token 块，返回 :class:`DatasetBundle`。
 
     词表始终在全部句子上构建（固定分词器）；``smoke=True`` 时只取语料前
-    ``SMOKE_SENTENCES`` 句参与划分与打包，并把块数缩小为 32 / 8。默认块数为
-    训练 128、验证 16，块长度 ``T = max_length``。
+    ``SMOKE_SENTENCES`` 句参与划分与打包，并把块数缩小为 32 / 8，且允许重复填充。
+    ``require_unique_blocks=True``（正式实验使用）时要求两个划分的重复次数都为 1，
+    语料不足会直接报错。
     """
 
     sentences = load_corpus(corpus_path)
@@ -236,22 +274,21 @@ def build_dataset(
     if smoke:
         sentences = sentences[:SMOKE_SENTENCES]
     train_sentences, val_sentences = split_sentences(sentences, seed=seed)
-    train_blocks = pack_blocks(
-        encode_sentences(train_sentences, vocab),
-        max_length,
-        SMOKE_TRAIN_BLOCKS if smoke else TRAIN_BLOCKS,
-    )
-    val_blocks = pack_blocks(
-        encode_sentences(val_sentences, vocab),
-        max_length,
-        SMOKE_VAL_BLOCKS if smoke else VAL_BLOCKS,
-    )
+    train_ids = encode_sentences(train_sentences, vocab)
+    val_ids = encode_sentences(val_sentences, vocab)
+    allow_repeat = smoke or not require_unique_blocks
+    num_train = SMOKE_TRAIN_BLOCKS if smoke else TRAIN_BLOCKS
+    num_val = SMOKE_VAL_BLOCKS if smoke else VAL_BLOCKS
+    train_blocks = pack_blocks(train_ids, max_length, num_train, allow_repeat=allow_repeat)
+    val_blocks = pack_blocks(val_ids, max_length, num_val, allow_repeat=allow_repeat)
     return DatasetBundle(
         train_blocks=train_blocks,
         val_blocks=val_blocks,
         vocab=vocab,
         train_sentences=tuple(train_sentences),
         val_sentences=tuple(val_sentences),
+        train_repeats=repeat_count(train_ids, max_length, num_train),
+        val_repeats=repeat_count(val_ids, max_length, num_val),
     )
 
 

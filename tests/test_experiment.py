@@ -8,25 +8,34 @@ import pytest
 import torch
 
 import experiment
+from src.data import build_dataset
 from src.experiment import (
     ATTENTIONS,
     REQUIRED_METRIC_FIELDS,
     SUMMARY_COLUMNS,
+    discover_results,
     load_results,
     plot_comparison_curves,
     run_directory,
     validate_lengths,
+    write_multiseed_summary,
 )
 from src.training import RunDirectoryExistsError
 
 SMALL_MODEL = ["--d-model", "16", "--num-heads", "2", "--num-layers", "1", "--d-ff", "32"]
 LENGTHS = [8, 16]
+ROOT = Path(__file__).resolve().parents[1]
+# 正式实验语料（Tiny Shakespeare）：token 流足够长，可在 repeats == 1 下填满 128 块。
+FORMAL_CORPUS = ROOT / "data" / "formal_corpus.txt"
+# 小语料（lab8 的 40 句）：只用于 smoke 与 repeats == 1 的失败路径。
+TINY_CORPUS = ROOT / "data" / "tiny_corpus.txt"
 
 
 def run_matrix(output_dir: Path, *extra: str, lengths=LENGTHS) -> list[dict]:
     return experiment.main([
         "--output-dir", str(output_dir), "--lengths", *[str(length) for length in lengths],
-        "--epochs", "2", "--max-batches", "1", "--device", "cpu", *SMALL_MODEL, *extra,
+        "--epochs", "2", "--max-batches", "1", "--device", "cpu",
+        "--corpus", str(FORMAL_CORPUS), *SMALL_MODEL, *extra,
     ])
 
 
@@ -46,8 +55,11 @@ def test_full_matrix_records_everything(tmp_path):
         assert "git_dirty" in row and "git_dirty" in SUMMARY_COLUMNS
         assert isinstance(row["git_dirty"], (bool, type(None)))
         assert isinstance(row["timestamp"], str) and row["timestamp"][4] == "-"
-        assert 0 < row["final_val_loss"] < 10 and row["best_val_loss"] <= row["final_val_loss"]
+        # 语料换成 1 万词级别后初始 loss 约 ln(vocab_size) ≈ 9.35，这里只检查数值有限且在合理区间内。
+        assert 0 < row["final_val_loss"] < 20 and row["best_val_loss"] <= row["final_val_loss"]
         assert row["peak_memory_bytes"] is None and row["peak_memory_mib"] is None
+        assert row["train_repeats"] == 1 and row["val_repeats"] == 1
+        assert row["corpus"].endswith("formal_corpus.txt")
         assert row["steps"] == 2 and row["mean_tokens_per_second"] > 0
         assert row["d_model"] == 16 and row["num_layers"] == 1
         # 每组运行的产物齐全；smoke 未开启，目录名带 _mb1。
@@ -193,3 +205,77 @@ def test_length_validation():
         experiment.main(["--output-dir", "unused", "--lengths", "1", "--device", "cpu"])
     with pytest.raises(ValueError, match="divisible"):
         experiment.main(["--output-dir", "unused", "--d-model", "18", "--num-heads", "4", "--device", "cpu"])
+
+
+def test_formal_runs_require_repeats_one(tmp_path):
+    # 正式实验：小语料凑不满 128 个块，必须报错而不是悄悄重复文本。
+    with pytest.raises(ValueError, match="repeats == 1"):
+        build_dataset(TINY_CORPUS, 32, require_unique_blocks=True)
+    dataset = build_dataset(FORMAL_CORPUS, 32, require_unique_blocks=True)
+    assert dataset.train_repeats == 1 and dataset.val_repeats == 1
+    assert dataset.train_blocks.shape == (128, 32) and dataset.val_blocks.shape == (16, 32)
+    # smoke 模式允许重复（小语料只用于冒烟）。
+    smoke = build_dataset(TINY_CORPUS, 32, smoke=True)
+    assert smoke.train_repeats > 1
+    # 走 CLI 时同样在开始训练前就失败，不会留下半成品目录。
+    with pytest.raises(ValueError, match="repeats == 1"):
+        experiment.main([
+            "--output-dir", str(tmp_path), "--corpus", str(TINY_CORPUS), "--lengths", "8",
+            "--epochs", "1", "--device", "cpu", *SMALL_MODEL,
+        ])
+    assert not list(tmp_path.glob("*/metrics.json"))
+
+
+def test_discover_results_excludes_smoke_by_default(tmp_path):
+    run_matrix(tmp_path)  # 4 个正式运行
+    experiment.main([
+        "--output-dir", str(tmp_path), "--lengths", "8", "--epochs", "1", "--device", "cpu",
+        "--smoke", *SMALL_MODEL,
+    ])  # 2 个冒烟运行，与正式运行混放在同一目录
+    everything = discover_results(tmp_path, include_smoke=True)
+    formal = discover_results(tmp_path)
+    assert len(everything) == 6
+    assert len(formal) == 4
+    assert all(not row["smoke"] for row in formal)
+    assert any(row["smoke"] for row in everything)
+    # 只按 smoke 过滤长度时，仍然能用显式参数拿到它们。
+    smoke_only = [row for row in everything if row["smoke"]]
+    assert {row["max_length"] for row in smoke_only} == {8}
+    # --plot-only 默认也不把 smoke 混进汇总。
+    experiment.main(["--output-dir", str(tmp_path), "--device", "cpu", "--plot-only"])
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert len(summary["runs"]) == 4 and summary["smoke"] is False
+
+
+def test_multiseed_summary_reports_mean_and_std(tmp_path):
+    seeds = (42, 43, 44)
+    values = {"best_val_loss": (4.0, 5.0, 6.0), "steady_state_tokens_per_second": (100.0, 200.0, 300.0)}
+    for index, seed in enumerate(seeds):
+        for attention in ATTENTIONS:
+            run_dir = tmp_path / f"s{seed}" / f"{attention}_T64"
+            run_dir.mkdir(parents=True)
+            (run_dir / "metrics.json").write_text(json.dumps({
+                "attention": attention, "max_length": 64, "seed": seed, "smoke": False,
+                "max_batches": None, "epochs": 20, "batch_size": 16,
+                "final_train_loss": 1.0, "final_val_loss": 9.0,
+                "best_val_loss": values["best_val_loss"][index],
+                "steady_state_tokens_per_second": values["steady_state_tokens_per_second"][index],
+                "peak_memory_mib": None,
+            }), encoding="utf-8")
+    path = write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms.csv")
+    with path.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 2  # 两种注意力 × 1 个长度
+    softmax = rows[0]
+    assert softmax["attention"] == "softmax" and softmax["n_seeds"] == "3"
+    assert softmax["seeds"] == "42 43 44"
+    assert float(softmax["best_val_loss_mean"]) == pytest.approx(5.0)
+    assert float(softmax["best_val_loss_std"]) == pytest.approx(1.0)  # 样本标准差（ddof=1）
+    assert float(softmax["steady_state_tokens_per_second_mean"]) == pytest.approx(200.0)
+    assert softmax["peak_memory_mib_mean"] == "" and softmax["peak_memory_mib_std"] == ""
+    # 混入不同 epochs 的运行要拒绝，避免把 smoke 与正式运行统计在一起。
+    mixed = json.loads((tmp_path / "s42" / "softmax_T64" / "metrics.json").read_text(encoding="utf-8"))
+    mixed["epochs"] = 2
+    (tmp_path / "s42" / "softmax_T64" / "metrics.json").write_text(json.dumps(mixed), encoding="utf-8")
+    with pytest.raises(ValueError, match="different epochs"):
+        write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms2.csv")

@@ -17,6 +17,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import statistics
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,6 +67,7 @@ __all__ = [
     "run_directory",
     "run_experiment",
     "validate_lengths",
+    "write_multiseed_summary",
     "write_summary",
 ]
 
@@ -175,7 +177,9 @@ def run_experiment(
     results: list[dict[str, Any]] = []
     for length in lengths:
         # 同一长度下两种注意力共用同一份数据块（同一 seed 的同一划分）。
-        dataset = build_dataset(corpus, length, seed=seed, smoke=smoke)
+        # 正式运行要求 repeats == 1：验证块里不能再出现为凑块数而重复的文本。
+        dataset = build_dataset(corpus, length, seed=seed, smoke=smoke,
+                                require_unique_blocks=not smoke)
         for attention in ATTENTIONS:
             run_dir = ensure_run_dir_writable(
                 run_directory(output_dir, attention, length, smoke=smoke, max_batches=max_batches),
@@ -203,6 +207,8 @@ def run_experiment(
                 "corpus": str(corpus),
                 "train_sentences": len(dataset.train_sentences),
                 "val_sentences": len(dataset.val_sentences),
+                "train_repeats": dataset.train_repeats,
+                "val_repeats": dataset.val_repeats,
                 "output_dir": str(run_dir),
             }
             missing = set(REQUIRED_METRIC_FIELDS) - set(metrics)
@@ -225,18 +231,24 @@ def run_experiment(
             del model
     # 汇总覆盖 output_dir 下所有已有 metrics.json 的运行（含本次刚跑完的），这样分批重跑
     # （例如先全矩阵、再 `--lengths 8 --overwrite`）后 summary 仍包含其余长度。
-    all_results = discover_results(output_dir)
+    # 默认排除 smoke 运行：冒烟结果不参与正式汇总与曲线。
+    all_results = discover_results(output_dir, include_smoke=smoke)
     write_summary(all_results, output_dir)
     plot_results(all_results, output_dir)
     return results
 
 
 def discover_results(
-    output_dir: str | Path, *, lengths: Sequence[int] | None = None
+    output_dir: str | Path,
+    *,
+    lengths: Sequence[int] | None = None,
+    include_smoke: bool = False,
 ) -> list[dict[str, Any]]:
     """扫描 ``output_dir`` 下所有带 ``metrics.json`` 的运行目录，按 (T, softmax, linear) 排序返回。
 
-    ``lengths`` 不为 None 时只保留这些序列长度。一个运行都没有时抛出 FileNotFoundError。
+    ``lengths`` 不为 None 时只保留这些序列长度。``include_smoke=False``（默认）跳过
+    ``smoke=True`` 的冒烟运行，避免它们混进正式汇总与曲线；显式传 True 可全部返回。
+    一个运行都没有时抛出 FileNotFoundError。
     """
 
     output_dir = Path(output_dir)
@@ -253,6 +265,8 @@ def discover_results(
             continue
         if wanted is not None and int(row["max_length"]) not in wanted:
             continue
+        if bool(row.get("smoke")) and not include_smoke:
+            continue
         # 以实际所在目录为准，保证 loss_curves 能找到同目录的 history.json。
         row["output_dir"] = str(metrics_path.parent)
         results.append(row)
@@ -260,17 +274,85 @@ def discover_results(
         raise FileNotFoundError(
             f"no run with metrics.json found under {output_dir}"
             + (f" for lengths {sorted(wanted)}" if wanted is not None else "")
+            + ("" if include_smoke else " (smoke runs are excluded by default)")
             + " (run the experiment first)"
         )
     return _ordered(results)
 
 
 def load_results(
-    output_dir: str | Path, *, lengths: Sequence[int] | None = None
+    output_dir: str | Path,
+    *,
+    lengths: Sequence[int] | None = None,
+    include_smoke: bool = False,
 ) -> list[dict[str, Any]]:
     """读取 ``output_dir`` 下已有的运行记录（用于 ``--plot-only``）：自动发现，``lengths`` 只做过滤。"""
 
-    return discover_results(output_dir, lengths=lengths)
+    return discover_results(output_dir, lengths=lengths, include_smoke=include_smoke)
+
+
+def write_multiseed_summary(
+    output_dirs: Sequence[str | Path],
+    path: str | Path,
+    *,
+    include_smoke: bool = False,
+) -> Path:
+    """把多个 seed 的独立实验目录汇总成 ``(注意力, T)`` 的均值 ± 标准差表。
+
+    每个 ``output_dirs[i]`` 是一次完整矩阵运行的输出目录（通常对应一个 seed）。统计量用样本标准差
+    （``ddof=1``，n=3 时除以 2）；只有 1 个 seed 时标准差留空。各 run 的 epochs / batch_size /
+    max_batches 必须一致，否则抛出 ValueError，避免把 smoke 与正式运行混在一起统计。
+    """
+
+    rows: list[dict[str, Any]] = []
+    for output_dir in output_dirs:
+        rows.extend(discover_results(output_dir, include_smoke=include_smoke))
+    if not rows:
+        raise ValueError("no runs found in the given output directories")
+    for field in ("epochs", "batch_size", "max_batches"):
+        values = {row.get(field) for row in rows}
+        if len(values) != 1:
+            raise ValueError(f"cannot aggregate runs with different {field}: {sorted(map(str, values))}")
+
+    grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for row in rows:
+        grouped.setdefault((row["attention"], int(row["max_length"])), []).append(row)
+
+    def stats(values: Sequence[float]) -> tuple[float | None, float | None]:
+        numbers = [float(value) for value in values if _usable(value)]
+        if not numbers:
+            return None, None
+        mean = statistics.fmean(numbers)
+        return mean, (statistics.stdev(numbers) if len(numbers) > 1 else None)
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    columns = (
+        "attention", "max_length", "n_seeds", "seeds",
+        "final_train_loss_mean", "final_train_loss_std",
+        "final_val_loss_mean", "final_val_loss_std",
+        "best_val_loss_mean", "best_val_loss_std",
+        "steady_state_tokens_per_second_mean", "steady_state_tokens_per_second_std",
+        "peak_memory_mib_mean", "peak_memory_mib_std",
+    )
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        for (attention, length) in sorted(grouped, key=lambda key: (key[1], ATTENTIONS.index(key[0]))):
+            runs = sorted(grouped[(attention, length)], key=lambda row: int(row["seed"]))
+            record: dict[str, Any] = {
+                "attention": attention,
+                "max_length": length,
+                "n_seeds": len(runs),
+                "seeds": " ".join(str(row["seed"]) for row in runs),
+            }
+            for field in ("final_train_loss", "final_val_loss", "best_val_loss",
+                          "steady_state_tokens_per_second", "peak_memory_mib"):
+                mean, std = stats([row.get(field) for row in runs])
+                record[f"{field}_mean"] = _csv_value(mean)
+                record[f"{field}_std"] = _csv_value(std)
+            writer.writerow(record)
+    return path
 
 
 def _csv_value(value: Any) -> Any:
