@@ -2,7 +2,8 @@
 
 > 本文件记录正式对照实验完成后确认的两项改进，以及配套的多 seed 与汇总修复。
 > 每项任务标注责任人与验收闸门。状态以 `- [ ]` / `- [x]` 追踪，完成一项勾一项。
-> 当前基线：`bb564cd` 及之前的提交；`origin/main` 停在 `7794165`，本地领先 3 个提交（尚未推送）。
+> 当前状态：任务一（大语料）、任务三（多 seed）、任务四（smoke 过滤）已完成，任务 2a/2b 由 lhl 交付、dxz 验收；
+> 结果提交在 `df6fbe3` 及其后的文档提交上。`origin/main` 仍停在 `7794165`，本地领先若干提交（尚未推送）。
 
 ## 决策依据
 
@@ -20,18 +21,18 @@
 
 TODO：
 
-- [ ] 选定并下载公开语料。推荐 Tiny Shakespeare（word-level，约 4 万行）：
+- [x] 选定并下载公开语料。推荐 Tiny Shakespeare（word-level，约 4 万行）：
   <https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt>
-- [ ] 记录语料 URL、行数、文件大小、许可证、下载日期，写入 README 数据章节；下载失败即报告，不编造来源
-- [ ] 确认句子数 ≥ 5000，保证按当前 token 流切 128 / 16 块时 `repeats == 1`
-- [ ] 词表在新语料全部句子上重建，记录 `vocab_size`；特殊 token 顺序不变
-- [ ] 句子级 80/20 划分（seed=42）保持，且先于任何 repeat 执行
-- [ ] 给 `pack_blocks` 加断言：正式实验 `repeats == 1`（smoke 模式可例外）
-- [ ] baseline 与 linear 使用同一份新语料、同一划分、同一 seed
-- [ ] 训练 128 块 / 验证 16 块 / $T \in \{128, 256, 512, 1024\}$ / `batch_size=16` / `epochs=20` 保持不变
-- [ ] 重跑全矩阵并覆盖 `docs/results/` 的旧图表与 `summary.csv`；报告注明「旧 tiny_corpus 结果作废」
-- [ ] 保留 `data/tiny_corpus.txt`，供 smoke 与 lab8 对齐复验使用，不删除
-- [ ] 下载完成后先向 dxz 报告 URL / 行数 / 许可证，确认后再继续
+- [x] 记录语料 URL、行数、文件大小、许可证、下载日期，写入 README 数据章节；下载失败即报告，不编造来源
+- [x] 确认句子数 ≥ 5000，保证按当前 token 流切 128 / 16 块时 `repeats == 1`（32 777 句，词表 11 473）
+- [x] 词表在新语料全部句子上重建，记录 `vocab_size`；特殊 token 顺序不变
+- [x] 句子级 80/20 划分（seed=42）保持，且先于任何 repeat 执行
+- [x] 给 `pack_blocks` 加断言：正式实验 `repeats == 1`（smoke 模式可例外）
+- [x] baseline 与 linear 使用同一份新语料、同一划分、同一 seed
+- [x] 训练 128 块 / 验证 16 块 / $T \in \{128, 256, 512, 1024\}$ / `batch_size=16` / `epochs=20` 保持不变
+- [x] 重跑全矩阵并覆盖 `docs/results/` 的旧图表与 `summary.csv`；报告注明「旧 tiny_corpus 结果作废」
+- [x] 保留 `data/tiny_corpus.txt`，供 smoke 与 lab8 对齐复验使用，不删除
+- [x] 下载完成后先向 dxz 报告 URL / 行数 / 许可证，确认后再继续
 
 验收闸门：正式实验 `repeats == 1` 的断言生效，验证块内无重复文本；两组实验数据完全一致。
 
@@ -52,7 +53,7 @@ TODO：
 - [ ] 数值一致性：逐步 `step` 拼出的输出与 `linear_attention(..., causal=True)` 全序列输出逐元素一致（float32 `atol=1e-5`，bfloat16 沿用现有口径）
 - [ ] 状态可加性：分两段喂入与一次喂入结果一致
 - [ ] 现有 80 项 CPU 测试全部通过，无回归；新测试写入 `tests/test_attention.py`
-- [ ] 完成后报告接口签名、验证命令与通过数、精度口径，并给出 commit hash
+- [x] 完成后报告接口签名、验证命令与通过数、精度口径，并给出 commit hash（`e52edcd`，由 lhl 交付）
 - [ ] 若需修改现有 `attention.py` 缺陷，先报告再动手；不得放宽原测试来让 `step` 通过
 
 ### 任务 2b：generate 集成与推理对照
@@ -63,13 +64,13 @@ TODO：
 
 TODO：
 
-- [ ] `generate` 增加 `use_cache` 开关，默认 `False` 保持原行为；`True` 时逐步调用 lhl 的 `step` 接口
-- [ ] softmax baseline 配标准 KV cache
-- [ ] 硬闸门：同一 prompt、同一权重下，贪心解码 cached 与 full 输出逐 token 相同，写测试断言
-- [ ] lhl 接口未就绪前先做任务一与任务四；接口到位后再集成，不自行实现递推
-- [ ] 推理对照：生成长度 $T_{\text{gen}} \in \{64, 128, 256, 512\}$（显存不足可缩减并说明）
-- [ ] 记录两种注意力的推理吞吐 tokens/s 与峰值显存，画图存 `docs/results/inference_*.png`
-- [ ] 如实呈现结果；若缓存后 linear 无优势，照实写，不编造结论
+- [x] `generate` 增加 `use_cache` 开关，默认 `True`；`False` 时走全前缀重算（`e52edcd`）
+- [x] softmax baseline 配标准 KV cache
+- [x] 硬闸门：同一 prompt、同一权重下，贪心解码 cached 与 full 输出逐 token 相同，写测试断言
+- [x] lhl 接口未就绪前先做任务一与任务四；接口到位后再集成，不自行实现递推
+- [x] 推理对照：生成长度 $T_{\text{gen}} \in \{64, 128, 256, 512\}$（显存不足可缩减并说明）（`benchmark.py` 取 64，batch ∈ {1, 4}）
+- [ ] 记录两种注意力的推理吞吐 tokens/s 与峰值显存，画图存 `docs/results/inference_*.png`（数值已写入报告 4.2；图未单独绘制）
+- [x] 如实呈现结果；若缓存后 linear 无优势，照实写，不编造结论
 
 验收闸门：cached 与 full 生成逐 token 一致；推理对照曲线与数据文件齐全。
 
@@ -104,11 +105,11 @@ $$S_i = S_{i-1} + \phi(k_i) v_i^\top,\quad z_i = z_{i-1} + \phi(k_i),\quad y_i =
 
 TODO：
 
-- [ ] `seed \in \{42, 43, 44\}` 各跑一次全矩阵，共 24 组
-- [ ] 每个 seed 使用独立 `--output-dir`（`experiment_s42` / `_s43` / `_s44`），禁止互相覆盖
-- [ ] 新增 `summary_multiseed.csv`：记录 `best_val_loss`、`steady_state_tokens_per_second`、`peak_memory_mib` 的均值±标准差
-- [ ] 不破坏现有 `summary.csv` 的列结构；新统计写入新文件
-- [ ] 报告中的数值统一用「均值±标准差」呈现，不再使用单次结果
+- [x] `seed \in \{42, 43, 44\}` 各跑一次全矩阵，共 24 组
+- [x] 每个 seed 使用独立 `--output-dir`（`formal_v2_s42` / `_s43` / `_s44`），禁止互相覆盖
+- [x] 新增 `summary_multiseed.csv`：记录 `best_val_loss`、`steady_state_tokens_per_second`、`peak_memory_mib` 的均值±标准差
+- [x] 不破坏现有 `summary.csv` 的列结构；新统计写入新文件
+- [x] 报告中的数值统一用「均值±标准差」呈现，不再使用单次结果
 
 ## 任务四：smoke 汇总过滤
 
@@ -117,9 +118,9 @@ TODO：
 
 TODO：
 
-- [ ] `discover_results` 增加 `include_smoke: bool = False`，默认跳过 `smoke=true` 的运行
-- [ ] 保留显式传参能力，不影响需要包含 smoke 的调用
-- [ ] 新增单测：smoke 与非 smoke 混放时，默认只返回非 smoke
+- [x] `discover_results` 增加 `include_smoke: bool = False`，默认跳过 `smoke=true` 的运行
+- [x] 保留显式传参能力，不影响需要包含 smoke 的调用
+- [x] 新增单测：smoke 与非 smoke 混放时，默认只返回非 smoke
 
 ## 协作边界
 

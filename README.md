@@ -9,7 +9,7 @@
 ## 方向
 
 复现论文提出的 Transformer 组件：**Linear Attention（线性注意力）**。
-模块 A（线性注意力核心与数值单测）、模块 B（模型集成与训练）、模块 C（序列长度对照实验）均已完成：模块 A 的 86 项测试（含 6 项 CUDA 测试）已在 RTX 4060 上真实执行通过，正式对照实验结果见[实验报告](report-template.md)与 [`docs/results/`](docs/results/)。
+模块 A（线性注意力核心与数值单测，含缓存推理状态接口）、模块 B（模型集成与训练）、模块 C（序列长度对照实验 + 多 seed 重复 + 缓存推理对照）均已完成。正式实验使用 Tiny Shakespeare 语料、3 个随机种子，在 RTX 4060 上完成 24 组运行；结果见[实验报告](report-template.md)与 [`docs/results/`](docs/results/)。
 
 ## 背景
 
@@ -68,13 +68,14 @@ linear-attention/
 ├── benchmark.py            # 合成 token 的训练核与缓存推理对照
 ├── .gitignore
 ├── data/
-│   └── tiny_corpus.txt     # 训练语料（与 lab8 同一文件，40 句）
+│   ├── formal_corpus.txt   # 正式实验语料（Tiny Shakespeare，40 000 行）
+│   └── tiny_corpus.txt     # lab8 的 40 句，仅用于 smoke 与 baseline 对齐复验
 ├── docs/
 │   ├── team-workflow.svg       # 实验流程与分工示意图
 │   ├── experiment-flow.svg     # 对照实验操作流程图
 │   ├── linear-attention.md    # 模块 A 方法、接口、验证与交接
 │   ├── optimization-backlog.md # 后续优化任务清单（TODO 与责任人）
-│   └── results/               # 正式实验的曲线图与 summary.csv
+│   └── results/               # 正式实验的曲线图、summary.csv 与多 seed 统计
 ├── src/
 │   ├── __init__.py
 │   ├── attention.py        # 线性注意力核心（模块 A）
@@ -113,14 +114,27 @@ uv run --frozen --extra cpu python train.py --help
 # 单次训练：--attention {softmax,linear}，--max-length 为序列长度 T，默认 128
 uv run --frozen --extra cu130 python train.py --attention linear --max-length 256
 
-# 冒烟检查（几秒钟）：请指定单独的输出目录，汇总会收录该目录下的全部运行
+# 冒烟检查（几秒钟，用小语料）：请指定单独的输出目录；smoke 运行默认不进入汇总
 uv run --frozen --extra cu130 python experiment.py --smoke --max-batches 2 --epochs 2 --output-dir outputs/smoke
 
-# 正式对照实验：T ∈ {128, 256, 512, 1024} × {softmax, linear}，共 8 组，RTX 4060 上约 1-2 分钟
-uv run --frozen --extra cu130 python experiment.py --output-dir outputs/experiment --seed 42 --lengths 128 256 512 1024 --epochs 20 --batch-size 16
+# 正式对照实验：T ∈ {128, 256, 512, 1024} × {softmax, linear}，共 8 组
+# 每个 seed 用独立输出目录；RTX 4060 上单 seed 约 1 分钟
+for s in 42 43 44; do
+  uv run --frozen --extra cu130 python experiment.py \
+    --output-dir outputs/formal_v2_s$s --seed $s --corpus data/formal_corpus.txt \
+    --lengths 128 256 512 1024 --epochs 20 --batch-size 16
+done
 
-# 只根据已有结果重画曲线
-uv run --frozen --extra cu130 python experiment.py --plot-only --output-dir outputs/experiment
+# 多 seed 汇总（均值 ± 样本标准差）
+uv run --frozen --extra cu130 python experiment.py \
+  --multiseed-dirs outputs/formal_v2_s42 outputs/formal_v2_s43 outputs/formal_v2_s44 \
+  --multiseed-csv docs/results/summary_multiseed.csv
+
+# 只根据已有结果重画曲线（smoke 运行默认被排除）
+uv run --frozen --extra cu130 python experiment.py --plot-only --output-dir outputs/formal_v2_s42
+
+# 训练核与缓存推理基准（合成 token，单独隔离注意力核的开销）
+uv run --frozen --extra cu130 python benchmark.py --device cuda --output outputs/benchmark.csv
 ```
 
 ### RTX 4060 模型优化验收
@@ -135,7 +149,7 @@ uv run --frozen --extra cu130 python experiment.py --device cuda --corpus data/f
 
 训练默认启用块长 32 的线性核和 SDPA softmax，CUDA 自动选择 BF16 混合精度并启用 fused AdamW。可用 `--precision fp32` 对比全精度，用 `--linear-kernel prefix --chunk-size 64` 和 `--softmax-backend explicit` 选择历史注意力实现。正常生成默认启用缓存，调用 `generate(..., use_cache=False)` 可对照全前缀。
 
-历史 GPU 结果来自 `fcff8ae`，当时 `125 passed`（其中 6 项 CUDA 测试真实执行）。对应曲线图与 CSV 见 [`docs/results/`](docs/results/)，优化版使用独立输出目录。
+`fcff8ae` 及更早的 GPU 结果基于 40 句小语料，已由本轮 Tiny Shakespeare 结果取代（旧数值作废）。当前结果来自 `df6fbe3` 上运行的 24 组实验（3 个 seed），`135` 项既有测试与本轮新增 3 项合计 `138 passed`，其中 10 项 CUDA 测试真实执行。曲线图与 CSV 见 [`docs/results/`](docs/results/)，原始输出目录为 `outputs/formal_v2_s{42,43,44}`（已被 gitignore）。
 
 ## 实验计划
 
@@ -155,35 +169,62 @@ uv run --frozen --extra cu130 python experiment.py --device cuda --corpus data/f
 | 配置项 | 取值 |
 | --- | --- |
 | 设备 | 本机 NVIDIA GeForce RTX 4060 Laptop GPU（8GB），正式对照实验统一在此设备完成 |
-| 随机种子 | 42（baseline 与 linear 一致，每组实验固定） |
+| 随机种子 | `42 / 43 / 44`，每个 seed 跑一次全矩阵（共 24 组）；同一次运行内 baseline 与 linear 用同一 seed |
 | 超参数 | `d_model=64`、`num_heads=4`、`num_layers=2`、`d_ff=128`、`dropout=0.1`、`lr=3e-3`、`batch_size=16`、`epochs=20`（沿用 lab8 默认值） |
 | 序列长度 | `T ∈ {128, 256, 512, 1024}` |
-| 评价指标 | loss、训练吞吐（tokens/s）、峰值显存；按序列长度画对比曲线 |
+| 评价指标 | loss、训练吞吐（tokens/s）、峰值显存；按序列长度画对比曲线，数值以 3 个 seed 的均值 ± 样本标准差呈现 |
+| 语料 | Tiny Shakespeare（`data/formal_corpus.txt`，40 000 行），word-level 分词，词表 11 473 |
 
 > **torch 后端**：dxz 用 `uv sync --extra cu130` 获得 CUDA 版 torch（`2.14.1+cu130`，可调用 RTX 4060），lhl 用 `--extra cpu` 获得 CPU 版（`2.15.0+cpu`）。实际 PyTorch / CUDA 版本以执行时 `torch.__version__` 与 `torch.version.cuda` 为准，记入实验报告。
 
-> **数据划分（已确定，实现在 `src/data.py`）**：语料沿用 lab8 的 `data/tiny_corpus.txt`（40 句）。先做句子级划分、再做 repeat：用 `torch.Generator().manual_seed(seed)` 生成确定性随机排列，按 80/20 划为 32 句训练 / 8 句验证；每句编码为 `<bos> … <eos>`，两个划分各自把句子流重复若干次后切成定长 T 的块（训练 128 块 = 8 个 batch × 16，验证 16 块），块内无 padding。因为划分发生在 repeat 之前，验证句子不会进入训练块。词表在全部 40 句上构建（211 个 token，视为固定分词器）。已知局限：验证集只有 8 句且靠 repeat 填充，验证 loss 只是弱泛化指标。
+### 语料
 
-### 正式对照实验结果（2026-12-07，RTX 4060 Laptop 8GB，torch 2.14.1+cu130 / CUDA 13.0，seed=42，未使用 `--max-batches`）
+| 项目 | 值 |
+| --- | --- |
+| 文件 | `data/formal_corpus.txt`（正式实验）、`data/tiny_corpus.txt`（lab8 的 40 句，只用于 smoke 与 baseline 对齐复验） |
+| 来源 | <https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt> |
+| 规模 | 40 000 行（其中非空句子 32 777 行），1 155 390 字节；下载后仅去除 2 行的行尾空格 |
+| 校验 | 原始下载 md5 `6fb458f1232090904fb40fe944165e91`；入库版本 md5 `bb6cc66b367779dc1eca77d500c90ac7` |
+| 许可证 | 仓库 karpathy/char-rnn 为 MIT；文本为莎士比亚作品子集，属公有领域 |
+| 下载日期 | 2026-12-07 |
+| 词表/切分 | word-level（正则 `\w+|[^\w\s]` + 小写化，与 lab8 一致），词表 11 473 个 token；每句编码为 `<bos> … <eos>` |
 
-每组 20 epoch × 8 步 = 160 步；吞吐取去掉第 1 个 epoch 的稳态值。完整数据见 [`docs/results/summary.csv`](docs/results/summary.csv)，曲线见 [`docs/results/comparison_curves.png`](docs/results/comparison_curves.png)。
+> **数据划分（实现在 `src/data.py`）**：先做句子级划分、再做 repeat：用 `torch.Generator().manual_seed(seed)` 生成确定性随机排列，按 80/20 划为 26 222 句训练 / 6 555 句验证；两个划分各自切成长度 T 的块（训练 128 块 = 8 个 batch × 16，验证 16 块），块内无 padding。划分发生在 repeat 之前，验证句子不会进入训练块。**正式运行强制 `repeats == 1`**（`require_unique_blocks=True`），语料不足以填满 128/16 块时直接报错，不再静默重复文本；smoke 模式允许重复。词表在全部句子上构建（视为固定分词器）。
 
-| T | 注意力 | 最终 train loss | 最佳 val loss（epoch） | 稳态吞吐 tokens/s | 峰值显存 MiB |
+### 正式对照实验结果（2026-12-07，RTX 4060 Laptop 8GB，torch 2.14.1+cu130 / CUDA 13.0，`df6fbe3`，未使用 `--max-batches`）
+
+每组 20 epoch × 8 步 = 160 步；吞吐取去掉第 1 个 epoch 的稳态值。数值为 3 个 seed（42/43/44）的**均值 ± 样本标准差**；峰值显存不随 seed 变化，因此标准差为 0。完整数据见 [`docs/results/summary_multiseed.csv`](docs/results/summary_multiseed.csv)（汇总）与 [`docs/results/summary.csv`](docs/results/summary.csv)（seed=42 逐组明细），曲线见 [`docs/results/comparison_curves.png`](docs/results/comparison_curves.png)。
+
+| T | 注意力 | 最终 train loss | 最佳 val loss | 稳态吞吐 tokens/s | 峰值显存 MiB |
 | --- | --- | --- | --- | --- | --- |
-| 128 | softmax | 0.027 | 4.617 (2) | 256 006 | 55.7 |
-| 128 | linear | 0.041 | 4.616 (2) | 146 972 | 65.6 |
-| 256 | softmax | 0.022 | 4.535 (3) | 293 592 | 138.5 |
-| 256 | linear | 0.046 | 4.544 (3) | 128 958 | 109.1 |
-| 512 | softmax | 0.026 | 4.593 (3) | 239 000 | 455.8 |
-| 512 | linear | 0.065 | 4.586 (3) | 186 153 | 196.1 |
-| 1024 | softmax | 0.065 | 4.725 (2) | 134 767 | 1677.4 |
-| 1024 | linear | 0.153 | 4.723 (2) | 219 038 | 375.0 |
+| 128 | softmax | 3.402 ± 0.276 | 4.989 ± 0.042 | 215 313 ± 23 877 | 303.5 ± 0.0 |
+| 128 | linear | 3.285 ± 0.144 | 4.984 ± 0.045 | 136 258 ± 22 331 | 314.5 ± 0.0 |
+| 256 | softmax | 3.720 ± 0.104 | 4.795 ± 0.046 | 297 931 ± 6 570 | 582.8 ± 0.0 |
+| 256 | linear | 3.546 ± 0.049 | 4.765 ± 0.030 | 175 901 ± 1 887 | 604.6 ± 0.0 |
+| 512 | softmax | 4.004 ± 0.187 | 4.653 ± 0.058 | 335 304 ± 4 227 | 1 136.9 ± 0.0 |
+| 512 | linear | 3.807 ± 0.127 | 4.624 ± 0.035 | 269 568 ± 1 073 | 1 184.2 ± 0.0 |
+| 1024 | softmax | 4.052 ± 0.064 | 4.549 ± 0.017 | 343 797 ± 3 893 | 2 249.3 ± 0.0 |
+| 1024 | linear | 3.986 ± 0.013 | 4.538 ± 0.021 | 302 602 ± 14 212 | 2 341.2 ± 0.0 |
 
 如实呈现的观察：
 
-- **吞吐**：T ≤ 512 时 linear 慢于 softmax（T=256 仅为 softmax 的 44%）；只有在 T=1024 时 linear 更快（约为 softmax 的 1.6 倍）。
-- **显存**：T ≥ 256 时 linear 的峰值显存更低，T=1024 时约为 softmax 的 22%（375 MiB vs 1677 MiB）；T=128 时反而略高。
-- **质量**：两种注意力的最佳验证 loss 几乎相同（差值 ≤ 0.01）；两者都严重过拟合（训练 loss 降到 0.02–0.15，验证 loss 从约 4.6 升到 7–8），linear 的最终训练 loss 略高。语料只有 40 句，这组 loss 不能说明泛化能力的差异。
+- **吞吐**：在全部四个长度上 softmax（SDPA 后端）都比 linear 快——T=128 时快 1.58 倍、256 时 1.69 倍、512 时 1.24 倍、1024 时 1.14 倍。差距随 T 缩小，到 T=1024 已接近，但没有出现反转。
+- **显存**：linear 的峰值显存比 softmax 高约 3.6%–4.2%（303.5 → 314.5、582.8 → 604.6、1 136.9 → 1 184.2、2 249.3 → 2 341.2 MiB）。这与小语料时期「linear 在长序列省显存」的结论相反：SDPA 不显式构造 $T\times T$ 矩阵，而词表 11 473 维的输出投影（logits 及其梯度）成为峰值显存的主要来源，注意力核的差异因此被掩盖。
+- **质量**：最佳验证 loss 在两组之间几乎相同（差值 0.001–0.030，小于 seed 间标准差），linear 略低；最终训练 loss 也是 linear 略低（3.29 vs 3.40 到 3.99 vs 4.05）。没有观察到线性注意力带来的质量损失，也没有观察到收益。
+- **过拟合**：T=128 时验证 loss 从最佳 4.989 回升到 5.15（每 epoch 只看 16 384 个 token，20 个 epoch 反复看同一批块）；T=1024 时最佳与最终几乎相同（4.549 → 4.551）。这与每个 epoch 处理的 token 数随 T 增长有关。
+
+### 训练核与缓存推理基准（`df6fbe3`，合成 token，词表 211，`benchmark.py`）
+
+正式实验里 11 473 维输出投影主导了耗时与显存，注意力核的差异被掩盖；基准用 211 词表的合成 token 隔离出核本身的开销（batch=16，BF16，10 步取中位数）：
+
+| T | 实现 | 训练 tokens/s | 峰值 MiB |
+| --- | --- | --- | --- |
+| 128 | softmax SDPA | 260 830 | 31.9 |
+| 128 | linear chunked (32) | 114 675 | 44.8 |
+| 1024 | softmax SDPA | 2 252 028 | 129.9 |
+| 1024 | linear chunked (32) | 1 211 245 | 238.1 |
+
+缓存推理（`generate`，生成长度 64，batch=4，T=1024）：linear 缓存解码 1 905 tokens/s（全前缀 1 561，提升 1.22 倍），softmax 缓存解码 3 244 tokens/s（全前缀 3 054，提升 1.06 倍）；注意力缓存为线性常数 34 816 字节（≈34 KiB），softmax 为 2 226 176 字节（≈2.2 MiB），相差约 64 倍（T=1024、batch=4）。cached 与 full 的逐 token 输出一致性由 `tests/test_models.py` 的 `torch.equal` 断言覆盖。
 
 ## 参考资料
 
