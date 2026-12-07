@@ -103,6 +103,18 @@ uv run --frozen --extra cpu python train.py --help
 
 GPU、真实训练数据、loss 曲线、tokens/s 与峰值显存均尚未验证，不填写实验结果。`train.py` 当前仍为参数解析骨架。
 
+### GPU 验收记录（dxz，2026-12-07）
+
+环境：NVIDIA GeForce RTX 4060 Laptop GPU（8GB），驱动 621.47；Python 3.11.18；PyTorch 2.14.1+cu130，CUDA 13.0。依赖来自仓库现有 `uv.lock`（`uv sync --frozen --extra cu130`），未改动锁文件。
+
+```powershell
+uv run --frozen --extra cu130 python -c "import torch; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available(), 'CUDA unavailable'; print(torch.cuda.get_device_name(0))"
+uv run --frozen --extra cu130 pytest -q -m cuda -rs
+uv run --frozen --extra cu130 pytest -q -rs
+```
+
+结果：`pytest -q -m cuda -rs` 为 `6 passed, 80 deselected`，6 项 CUDA 条件测试（float32 / float16 / bfloat16 × 非因果 / 因果，对照 float64 稠密核的输出与梯度）在 GPU 上真实执行而非跳过；全量 `86 passed`，与上文 CPU 记录的 `80 passed, 6 skipped` 合计一致。逐行复核 `src/attention.py` 未发现缺陷，实现与测试均未修改。模块 A 验收通过，后续模块 B / C 基于此版本接入。
+
 ## 交接验收
 
 模块 A 的 CPU 正确性与投影层接入检查已通过，可以交给 dxz 继续模块 B。函数签名、布尔掩码含义及归一化约定以本文与 `src/attention.py` 为准；无需 CUDA 扩展或额外库。
