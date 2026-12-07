@@ -16,3 +16,6 @@ outputs/
 data/cache/
 data/*.cache
 *.cache
+
+# v4 证据包明确入库（274 KB）；其余 *.zip 仍忽略，full 归档在 outputs/ 被忽略
+!docs/results/formal_v4_paired_evidence.zip
