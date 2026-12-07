@@ -72,6 +72,7 @@ linear-attention/
 │   ├── team-workflow.svg       # 实验流程与分工示意图
 │   ├── experiment-flow.svg     # 对照实验操作流程图
 │   ├── linear-attention.md    # 模块 A 方法、接口、验证与交接
+│   ├── optimization-backlog.md # 后续优化任务清单（TODO 与责任人）
 │   └── results/               # 正式实验的曲线图与 summary.csv
 ├── src/
 │   ├── __init__.py
