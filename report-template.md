@@ -20,7 +20,7 @@
 
 ## 3. 实验
 
-- 实验环境：NVIDIA GeForce RTX 4060 Laptop GPU（8GB），驱动 621.47；Python 3.11.18；PyTorch `2.14.1+cu130`，CUDA 13.0；依赖由 `uv sync --frozen --extra cu130` 安装。v4 运行期间锁定 SM 2550 MHz / mem 8001 MHz。
+- 实验环境：NVIDIA GeForce RTX 4060 Laptop GPU（8GB），驱动 621.47；Python 3.11.18；PyTorch `2.14.1+cu130`，CUDA 13.0；依赖由 `uv sync --frozen --extra cu130` 安装。v4 在运行前锁定 SM 2550 MHz / mem 8001 MHz（运行期间无遥测）。
 - 评价指标：
   - loss：逐 epoch 的训练 / 验证交叉熵（只对有效 token 求均值），报告最终训练 loss 与最佳验证 loss。
   - 训练吞吐 tokens/s：训练步（前向 + 反向 + 优化器步）处理的输入 token 数除以耗时，CUDA 计时前后同步；报告去掉第 1 个 epoch（含 CUDA 内核预热）的稳态值。
@@ -68,7 +68,7 @@
   ```
 
 - 测试：`uv run --frozen --extra cu130 pytest -q` → **150 passed**，其中 10 项 CUDA 测试在 GPU 上真实执行；`pytest -q -m cuda -rs` → 10 passed。cached 与 full 生成逐 token 一致由 `tests/test_models.py` 的 `torch.equal` 断言覆盖；`repeats == 1` 与块数自适应由 `tests/test_experiment.py` 覆盖（含「小语料 + T=4096 必须报错」的反例）；v4 口径（explicit 目录的 linear 不进入 linear 序列、`--three-way-explicit-max` 裁剪）由新增测试覆盖。
-- 遥测：`outputs/formal_v4_paired/gpu_telemetry.csv` 只捕获到 23:37–23:42 的空闲样本（SM 210 MHz、7–8 W，个别 8001 尖峰来自其他进程），**实验运行期间没有采样**。锁定值在跑前用 `nvidia-smi --query-gpu` 验证；不能逐秒证明运行中保持 2550 MHz，其有效性由 v4 的绝对吞吐（比 v3 高约 20%，T=256–2048）和轮间重复性间接支持。
+- 遥测：`outputs/formal_v4_paired/gpu_telemetry.csv` 覆盖 23:37:37–23:43:34（最后一组已于 23:36:34 结束）：大部分为 210 MHz/7–8 W 空闲，但夹有 29 个 2370 MHz、28 个 mem 8001、最高约 20.9 W 的短时突发（来自其他进程），**实验期间无采样**。锁定值在跑前用 `nvidia-smi --query-gpu` 验证；不能逐秒证明运行中保持 2550 MHz，其有效性由 v4 的绝对吞吐（T=256–2048 比 v3 高约 19–20%）和轮间重复性间接支持。
 
 ## 4. 结果
 
@@ -85,7 +85,7 @@
 | 8192 | 2（32/8） | 243 108 | 未测（见 4.5） | 328 569 | **1.351（1.351–1.352）** | — |
 | 16384 | 1（16/4） | 174 967 | 未测（见 4.5） | 326 795 | **1.868（1.865–1.868）** | — |
 
-（单位 tokens/s。linear 只取 `*_sdpa` 会话，与 SDPA 同会话、同热态配对；`*_explicit` 会话里的 linear 只用于 explicit 比值，不进入 linear/SDPA 比较。linear/explicit 是同一 explicit 会话内的比值。explicit T=128/256 的 r1 首次运行偏低（226 031、282 383），中位数改用 r2/r3；T=4096 的 explicit 在锁频下异常，整列不采用。三轮原始数值见 `docs/results/summary_v4.csv`。）
+（单位 tokens/s。linear 只取 `*_sdpa` 会话，与 SDPA 同会话、同热态配对；`*_explicit` 会话里的 linear 只用于 explicit 比值，不进入 linear/SDPA 比较。`linear_med` 是 SDPA 会话 linear；explicit 比值用 explicit 会话的 `linear_explicit_med`，`explicit_ratio_med` 是逐轮比值中位数。explicit T=128/256 的 r1 首次运行偏低（226 031、282 383），中位数落在 r2/r3（r1 偏低）；T=4096 的 explicit 在锁频下异常，整列不采用。三轮原始数值见 `docs/results/summary_v4.csv`。三方图中的点/标注为每 T 三轮均值、误差棒 min–max；本表与 CSV 为中位数。）
 
 **交叉点（v4 的唯一口径）**
 
@@ -177,7 +177,7 @@ linear 的状态缓存与 T 完全无关（只随 batch 线性增长，8 704 B/�
 | --- | --- | --- | --- |
 | v1 | 40 句小语料，`fcff8ae` 及更早 | 验证集是重复串记忆，严重过拟合 | 弃置 |
 | v2 | Tiny Shakespeare + 3 seed × 8 组（T≤1024），`df6fbe3`/`f4c80f2` | 只到 T≤1024，无 explicit/长序列；用 seed 噪声代替热噪声 | 归档 |
-| v3 | 三方基线 + 8192/16384，`c3e69a3`/`2a55eab` | 未锁频、跨会话平均；T=4096 两次差约 30%（204 110 热态 / 276 372 冷态），0.925 是热态 linear ÷ 冷态 SDPA 的跨状态伪影 | 结论收回，仅作图/基准归档 |
+| v3 | 三方基线 + 8192/16384，`c3e69a3`/`2a55eab` | 未锁频、跨会话平均；T=4096 两次差约 30%（204 110 热态 / 276 372 冷态），0.925 是热/冷两次 linear 的平均 ÷ 冷态 SDPA（(204110+276372)/2 ÷ 259697 = 0.79/1.06 的均值） | 结论收回，仅作图/基准归档 |
 | **v4** | **锁 SM 2550 / mem 8001，3 轮全量、同会话配对，`2a55eab`** | 无（遥测缺失与 explicit 4096 异常已披露） | **唯一标准** |
 
 ## 5. 结论

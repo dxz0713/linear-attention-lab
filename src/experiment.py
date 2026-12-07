@@ -983,6 +983,8 @@ def plot_three_way_throughput(
         )
         if not is_sdpa_session:
             continue
+        # 每个目录每个 T 假定只有一组运行；若同目录同 T 重复，后写入的会覆盖先写入的。
+        # 当前 v4 的每个会话目录都是每 T 一组，因此不改变行为。
         dir_linear = {
             int(row["max_length"]): float(row["steady_state_tokens_per_second"])
             for row in rows
@@ -1077,6 +1079,7 @@ def plot_three_way_throughput(
     # 图注拆成多行，避免长文本在固定画布宽度下被裁掉（每个 figure.text 只有一个锚点，不会自动换行）。
     note_lines = [
         "tokens/s = steady state (epoch >= 2), identical harness for all runs.",
+        "Markers/annotations = mean across runs; error bars = min-max; tables/CSV = median.",
         "linear series = runs from the SDPA session only; explicit-session linear is not mixed in.",
         "batch adapts with T: 1024→16, 2048→8, 4096→4, 8192→2, 16384→1.",
         "blocks adapt too: 4096→64/16, 8192→32/8, 16384→16/4 (train/val).",

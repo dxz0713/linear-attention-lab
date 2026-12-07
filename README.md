@@ -9,7 +9,7 @@
 ## 方向
 
 复现论文提出的 Transformer 组件：**Linear Attention（线性注意力）**。
-模块 A（线性注意力核心与数值单测，含缓存推理状态接口）、模块 B（模型集成与训练）、模块 C（三方基线对照 + 序列长度扩展到 16 384 + 缓存/解码推理对照）均已完成，实验在 **v4 冻结终止**。v4 在 RTX 4060 上锁定 SM 2550 MHz / mem 8001 MHz，完整跑 3 轮配对（每轮 16 组 linear+SDPA、12 组 linear+explicit，共 84 组，同一会话内相邻运行）。**linear 相对 SDPA 在 T=4096 首次稳定反超（三轮 1.087/1.096/1.095，中位 1.095；插值交叉约 T≈2.7–2.9k），8192 为 1.35×、16384 为 1.87×**；对 explicit softmax，T≤2048 的同会话比值为 0.71/0.73/1.42/2.16/3.50。v4 的绝对吞吐比 v3 高约 20%，绝对值不可与 v3 混比。结果见[实验报告](report-template.md)与 [`docs/results/`](docs/results/)，交接见 [`docs/handover-module-d.md`](docs/handover-module-d.md)。
+模块 A（线性注意力核心与数值单测，含缓存推理状态接口）、模块 B（模型集成与训练）、模块 C（三方基线对照 + 序列长度扩展到 16 384 + 缓存/解码推理对照）均已完成，实验在 **v4 冻结终止**。v4 在 RTX 4060 上锁定 SM 2550 MHz / mem 8001 MHz，完整跑 3 轮配对（每轮 16 组 linear+SDPA、12 组 linear+explicit，共 84 组，同一会话内相邻运行）。**linear 相对 SDPA 在 T=4096 首次稳定反超（三轮 1.087/1.096/1.095，中位 1.095；插值交叉约 T≈2.7–2.9k），8192 为 1.35×、16384 为 1.87×**；对 explicit softmax，T≤2048 的同会话比值为 0.71/0.73/1.42/2.16/3.50。v4 的绝对吞吐在 T=256–2048 比 v3 高约 19–20%（T=4096 +15.7%，8192/16384 约 +6%），绝对值不可与 v3 混比。结果见[实验报告](report-template.md)与 [`docs/results/`](docs/results/)，交接见 [`docs/handover-module-d.md`](docs/handover-module-d.md)。
 
 ## 背景
 
@@ -125,7 +125,7 @@ nvidia-smi -rgc
 nvidia-smi -rmc
 ```
 
-锁定值在跑前用 `nvidia-smi --query-gpu` 验证，但**实验运行期间没有逐秒遥测**：`outputs/formal_v4_paired/gpu_telemetry.csv` 只捕获到 23:37–23:42 的空闲样本（SM 210 MHz、7–8 W，个别 8001 尖峰来自其他进程），不能证明运行中始终锁在 2550 MHz。该锁定由 v4 的绝对吞吐（比 v3 高约 20%，T=256–2048）和轮间重复性（T=1024–16384 的比值相对波动 ≤0.9%）间接支持。
+锁定值在跑前用 `nvidia-smi --query-gpu` 验证。`outputs/formal_v4_paired/gpu_telemetry.csv` 覆盖 23:37:37–23:43:34（最后一组已于 23:36:34 结束）：大部分为 210 MHz/7–8 W 空闲，但夹有 29 个 2370 MHz、28 个 mem 8001、最高约 20.9 W 的短时突发（来自其他进程）；**实验期间无采样**，不能逐秒证明运行中锁在 2550 MHz。该锁定由 v4 的绝对吞吐（T=256–2048 比 v3 高约 19–20%）和轮间重复性（T=1024–16384 的比值相对波动 ≤0.9%）间接支持。
 
 训练与对照实验（GPU 机器）：
 
@@ -210,7 +210,7 @@ uv run --frozen --extra cu130 python experiment.py --plot-only --output-dir outp
 
 ### 正式对照实验结果（v4，2026-12-07，RTX 4060 Laptop 8GB，torch 2.14.1+cu130 / CUDA 13.0，`2a55eab`）
 
-v4 是当前唯一有效的正式结果：SM 锁 2550 MHz、mem 锁 8001 MHz，完整跑 3 轮（r1/r2/r3），每轮两个会话——`*_sdpa`（linear + softmax SDPA，T=128–16384，16 组）与 `*_explicit`（linear + softmax explicit，T=128–4096，12 组），共 **84 组**；每组 20 epoch，未使用 `--max-batches`。吞吐取去掉第 1 个 epoch 的稳态值；**比值一律用同一会话、同一 T 的相邻运行相除**，表中数值为三轮中位数。逐组明细见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv)（84 行），比值见 [`docs/results/summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)；曲线见 [`docs/results/comparison_curves.png`](docs/results/comparison_curves.png)（来自 r1_sdpa）与 [`docs/results/three_way_throughput.png`](docs/results/three_way_throughput.png)（6 个 v4 目录，`--three-way-explicit-max 2048`：explicit 只画到 2048，之后为虚线 O(T²) 预测）。
+v4 是当前唯一有效的正式结果：SM 锁 2550 MHz、mem 锁 8001 MHz，完整跑 3 轮（r1/r2/r3），每轮两个会话——`*_sdpa`（linear + softmax SDPA，T=128–16384，16 组）与 `*_explicit`（linear + softmax explicit，T=128–4096，12 组），共 **84 组**；每组 20 epoch，未使用 `--max-batches`。吞吐取去掉第 1 个 epoch 的稳态值；**比值一律用同一会话、同一 T 的相邻运行相除**，表中数值为三轮中位数。逐组明细见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv)（84 行），比值见 [`docs/results/summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)；曲线见 [`docs/results/comparison_curves.png`](docs/results/comparison_curves.png)（来自 r1_sdpa）与 [`docs/results/three_way_throughput.png`](docs/results/three_way_throughput.png)（6 个 v4 目录，`--three-way-explicit-max 2048`：explicit 只画到 2048，之后为虚线 O(T²) 预测）。图中点/标注为每 T 三轮均值、误差棒 min–max；本页表格与 CSV 为中位数。
 
 | T | batch（块数 tr/val） | softmax SDPA | softmax explicit | linear | linear/SDPA（三轮） | linear/explicit |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -223,7 +223,7 @@ v4 是当前唯一有效的正式结果：SM 锁 2550 MHz、mem 锁 8001 MHz，�
 | 8192 | 2（32/8） | 243 108 | 未测（见下） | 328 569 | **1.351（1.351–1.352）** | — |
 | 16384 | 1（16/4） | 174 967 | 未测（见下） | 326 795 | **1.868（1.865–1.868）** | — |
 
-（单位 tokens/s，三轮中位数。linear 只取 `*_sdpa` 会话，与 SDPA 同会话、同热态配对；`*_explicit` 会话里的 linear 只用于 explicit 比值，不进入 linear/SDPA 比较。linear/explicit 是同一 explicit 会话内的比值。explicit T=128/256 的 r1 首次运行偏低（226 031、282 383），中位数改用 r2/r3；T=4096 的 explicit 在锁频下异常，整列不采用。三轮全部原始数值见 CSV。）
+（单位 tokens/s，三轮中位数。linear 只取 `*_sdpa` 会话，与 SDPA 同会话、同热态配对；`*_explicit` 会话里的 linear 只用于 explicit 比值，不进入 linear/SDPA 比较。linear/explicit 是同一 explicit 会话内的比值。`linear_med` 是 SDPA 会话 linear；explicit 比值用 explicit 会话的 `linear_explicit_med`，`explicit_ratio_med` 是逐轮比值中位数。explicit T=128/256 的 r1 首次运行偏低（226 031、282 383），中位数落在 r2/r3（r1 偏低）；T=4096 的 explicit 在锁频下异常，整列不采用。三轮全部原始数值见 CSV。）
 
 **交叉点（v4 的唯一口径）**
 
@@ -256,7 +256,7 @@ v4 是当前唯一有效的正式结果：SM 锁 2550 MHz、mem 锁 8001 MHz，�
 
 三组差异很小：T ≥ 1024 的绝对差 ≤0.025（相对 ≤0.6%），T=256/512 最大约 0.06（≈1.2–1.3%），没有观察到一致的质量损失或收益。T ≥ 4096 后 loss 回升是每个 epoch 的块数减少（64/32/16 块）与样本更少所致，不影响同 T 的配对比较。linear 在每个 T 的所有运行中 `best_val_loss` **逐位相同**（T≤4096 为 6 次，8192/16384 为 3 次）；explicit 三轮逐位相同；SDPA 因 memory-efficient 反向在 CUDA 上非确定性，三轮相对差最大 **0.11%**（远低于 0.4% 容差）。
 
-**可复现性与 GPU 遥测**：linear 的 loss 轨迹三轮逐位相同，SDPA 的差异只来自非确定性反向（`metrics.json` 的 `deterministic: true` 只是「已请求确定性算法」的配置标记，`warn_only=True`，不代表逐位可复现）。吞吐的轮间重复性（比值相对波动）：T=1024/2048/4096 分别为 0.05%/0.15%/0.83%，T=8192/16384 为 0.02%/0.15%，T=512 为 0.53%；T=128/256 约 4–5%（短序列固定开销占比大）。**实验运行期间没有 GPU 遥测**：`outputs/formal_v4_paired/gpu_telemetry.csv` 只有 23:37–23:42 的空闲样本（SM 210 MHz、7–8 W），不能逐秒证明 2550 MHz；锁定值在跑前验证，并由 +20% 绝对吞吐和上述轮间重复性间接支持（详见运行命令的「GPU 锁频/解锁」）。
+**可复现性与 GPU 遥测**：linear 的 loss 轨迹三轮逐位相同，SDPA 的差异只来自非确定性反向（`metrics.json` 的 `deterministic: true` 只是「已请求确定性算法」的配置标记，`warn_only=True`，不代表逐位可复现）。吞吐的轮间重复性（比值相对波动）：T=1024/2048/4096 分别为 0.05%/0.15%/0.83%，T=8192/16384 为 0.02%/0.15%，T=512 为 0.53%；T=128/256 约 4–5%（短序列固定开销占比大）。**实验期间没有 GPU 遥测**：`outputs/formal_v4_paired/gpu_telemetry.csv` 覆盖 23:37:37–23:43:34（最后一组已于 23:36:34 结束）：大部分为 210 MHz/7–8 W 空闲，但夹有 29 个 2370 MHz、28 个 mem 8001、最高约 20.9 W 的短时突发（来自其他进程）；不能逐秒证明 2550 MHz。锁定值在跑前验证，并由 T=256–2048 的 +19–20% 绝对吞吐和上述轮间重复性间接支持（详见运行命令的「GPU 锁频/解锁」）。
 
 **两个数据质量问题（如实披露）**
 
@@ -303,7 +303,7 @@ linear 的状态缓存与 T 完全无关（只随 batch 线性增长，8 704 B/�
 | --- | --- | --- | --- |
 | v1 | 40 句小语料，`fcff8ae` 及更早 | 验证集是重复串记忆，严重过拟合 | 弃置 |
 | v2 | Tiny Shakespeare + 3 seed × 8 组（T≤1024），`df6fbe3`/`f4c80f2` | 只到 T≤1024，无 explicit/长序列；用 seed 噪声代替热噪声 | 归档 |
-| v3 | 三方基线 + 8192/16384，`c3e69a3`/`2a55eab` | 未锁频、跨会话平均；T=4096 两次差约 30%（204 110 热态 / 276 372 冷态），0.925 是热态 linear ÷ 冷态 SDPA 的跨状态伪影 | 结论收回，仅作图/基准归档 |
+| v3 | 三方基线 + 8192/16384，`c3e69a3`/`2a55eab` | 未锁频、跨会话平均；T=4096 两次差约 30%（204 110 热态 / 276 372 冷态），0.925 是热/冷两次 linear 的平均 ÷ 冷态 SDPA（(204110+276372)/2 ÷ 259697 = 0.79/1.06 的均值） | 结论收回，仅作图/基准归档 |
 | **v4** | **锁 SM 2550 / mem 8001，3 轮全量、同会话配对，`2a55eab`** | 无（遥测缺失与 explicit 4096 异常已披露） | **唯一标准** |
 
 ## 参考资料
