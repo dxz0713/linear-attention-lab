@@ -25,7 +25,7 @@ from typing import Any
 
 import matplotlib
 import torch
-from matplotlib.ticker import MaxNLocator
+from matplotlib.ticker import MaxNLocator, NullLocator
 
 from .data import build_dataset
 from .training import (
@@ -59,11 +59,15 @@ __all__ = [
     "DEFAULT_LENGTHS",
     "INFERENCE_CACHE_FIGURE",
     "INFERENCE_DECODE_FIGURE",
+    "PREDICTED_EXPLICIT_LABEL",
     "REQUIRED_METRIC_FIELDS",
     "SUMMARY_COLUMNS",
+    "THREE_WAY_FIGURE",
+    "THREE_WAY_STYLES",
     "TOKENS_PER_STEP",
     "adaptive_batch_size",
     "discover_results",
+    "find_throughput_crossover",
     "load_benchmark_rows",
     "load_results",
     "plot_comparison_curves",
@@ -71,6 +75,8 @@ __all__ = [
     "plot_inference_decode",
     "plot_loss_curves",
     "plot_results",
+    "plot_three_way_throughput",
+    "predict_quadratic",
     "run_directory",
     "run_experiment",
     "validate_lengths",
@@ -756,3 +762,300 @@ def plot_inference_decode(
     figure.savefig(Path(path), dpi=160)
     plt.close(figure)
     return Path(path)
+
+
+# ---------------------------------------------------------------- 三方吞吐图
+
+THREE_WAY_FIGURE = "three_way_throughput.png"
+# 三条实测序列的取数规则与样式：(图例标签, 注意力, softmax_backend, 颜色, 标记)。
+# linear 行的 softmax_backend 恒为 null，所以 backend=None 表示「不按后端筛选」。
+THREE_WAY_STYLES = (
+    ("linear", "linear", None, "tab:orange", "s"),
+    ("softmax SDPA", "softmax", "sdpa", "tab:blue", "o"),
+    ("softmax explicit", "softmax", "explicit", "tab:green", "^"),
+)
+PREDICTED_EXPLICIT_LABEL = "softmax explicit (predicted, O(T²))"
+
+
+def _throughput_points(
+    results: Sequence[Mapping[str, Any]], attention: str, backend: str | None = None
+) -> list[tuple[int, float]]:
+    """某一实现的 (T, 稳态 tokens/s)，**保留同一 T 的每一次运行**（重复跑用于误差棒）。
+
+    返回按 T 升序、同一 T 内保持扫描顺序的列表；聚合（均值 / min–max）由
+    :func:`_aggregate_points` 完成，这里不做去重，避免静默丢弃重复测量。
+    """
+
+    points: list[tuple[int, float]] = []
+    for row in _ordered(results):
+        if row.get("attention") != attention:
+            continue
+        if backend is not None and row.get("softmax_backend") != backend:
+            continue
+        if not _usable(row.get("steady_state_tokens_per_second")):
+            continue
+        points.append((int(row["max_length"]), float(row["steady_state_tokens_per_second"])))
+    return sorted(points, key=lambda point: point[0])
+
+
+def _aggregate_points(
+    points: Sequence[tuple[int, float]]
+) -> tuple[list[tuple[int, float]], dict[int, tuple[float, float]], dict[int, int]]:
+    """``(T, 值)`` 列表 → (均值点, 非对称误差, 每个 T 的 run 数)。
+
+    误差为 ``(mean - min, max - mean)``（``yerr`` 需要这种「下/上」非对称形式）；
+    只有 1 次运行的 T 不进误差字典，图中也就不会画误差棒。
+    """
+
+    grouped: dict[int, list[float]] = {}
+    for length, value in points:
+        grouped.setdefault(int(length), []).append(float(value))
+    means: list[tuple[int, float]] = []
+    errors: dict[int, tuple[float, float]] = {}
+    counts: dict[int, int] = {}
+    for length in sorted(grouped):
+        values = grouped[length]
+        mean = statistics.fmean(values)
+        means.append((length, mean))
+        counts[length] = len(values)
+        if len(values) > 1:
+            errors[length] = (mean - min(values), max(values) - mean)
+    return means, errors, counts
+
+
+def _group_by_length(points: Sequence[tuple[int, float]]) -> dict[int, list[float]]:
+    """``(T, 值)`` 列表 → ``{T: [该 T 的所有运行值]}``。"""
+
+    grouped: dict[int, list[float]] = {}
+    for length, value in points:
+        grouped.setdefault(int(length), []).append(float(value))
+    return grouped
+
+
+def _three_way_series(results: Sequence[Mapping[str, Any]]) -> dict[str, list[tuple[int, float]]]:
+    """三条实测序列：``linear`` / ``softmax_sdpa`` / ``softmax_explicit``（都取稳态吞吐）。"""
+
+    return {
+        "linear": _throughput_points(results, "linear"),
+        "softmax_sdpa": _throughput_points(results, "softmax", "sdpa"),
+        "softmax_explicit": _throughput_points(results, "softmax", "explicit"),
+    }
+
+
+def _series_key(attention: str, backend: str | None) -> str:
+    """``(注意力, 后端)`` → 三条序列的键名，与 :func:`_three_way_series` 保持一致。"""
+
+    return attention if backend is None else f"softmax_{backend}"
+
+
+def _ratio_text(values: Sequence[float]) -> str:
+    """比值文案：单次运行给单值，重复运行给「均值 (min–max)」。
+
+    均值与 min–max 都是 2 位小数；若四舍五入后上下界相同（如 1.336–1.339），改用 3 位小数，
+    避免把「有重复但很接近」写成看起来像单次测量的 ``1.34× (1.34–1.34×)``。
+    """
+
+    if len(values) == 1:
+        return f"{values[0]:.2f}×"
+    mean, low, high = statistics.fmean(values), min(values), max(values)
+    if f"{low:.2f}" == f"{high:.2f}":
+        return f"{mean:.3f}× ({low:.3f}–{high:.3f}×)"
+    return f"{mean:.2f}× ({low:.2f}–{high:.2f}×)"
+
+
+def find_throughput_crossover(
+    linear_points: Sequence[tuple[int, float]],
+    softmax_points: Sequence[tuple[int, float]],
+) -> int | None:
+    """按 T 升序返回**第一个**两组都有数据点且 ``linear > softmax`` 的 T；没有交叉则返回 None。
+
+    只比较两边都实测过的 T（长度不齐时跳过只有一边的点），因此返回的 T 一定是可对照的实测点。
+    """
+
+    softmax = {int(length): float(value) for length, value in softmax_points}
+    for length, value in sorted((int(length), float(value)) for length, value in linear_points):
+        other = softmax.get(length)
+        if other is None:
+            continue
+        if value > other:
+            return length
+    return None
+
+
+def predict_quadratic(
+    points: Sequence[tuple[int, float]], target_lengths: Sequence[int]
+) -> list[tuple[int, float]]:
+    """按 ``tps(T) = tps_last × (T_last / T)²`` 把最后一点外推（论文的 O(T²) 软注意力假设）。
+
+    返回 ``[(T, 预测值), ...]``，只包含严格大于最后实测长度的目标 T（不外推、也不插值更短的 T）。
+    该函数只服务于图中「预测」标注，不参与任何结论数值的计算。
+    """
+
+    ordered = sorted((int(length), float(value)) for length, value in points)
+    if not ordered:
+        raise ValueError("predict_quadratic needs at least one measured point")
+    last_length, last_value = ordered[-1]
+    predicted = []
+    for length in sorted({int(target) for target in target_lengths}):
+        if length <= last_length:
+            continue
+        predicted.append((length, last_value * (last_length / length) ** 2))
+    return predicted
+
+
+def plot_three_way_throughput(
+    output_dirs: Sequence[str | Path],
+    path: str | Path,
+    *,
+    predicted_from: int | None = 4096,
+) -> dict[str, Any]:
+    """三方训练吞吐图：linear / softmax SDPA / softmax explicit（横轴 log2、纵轴 log）。
+
+    多条 ``output_dirs`` 的运行记录先合并再画：``linear`` 取 ``attention=="linear"``，
+    ``softmax SDPA`` 取 ``softmax_backend=="sdpa"``，``softmax explicit`` 取
+    ``softmax_backend=="explicit"``。explicit 序列在 ``predicted_from``（默认最后实测点 T=4096）
+    之后用 :func:`predict_quadratic` 外推到全局最大实测 T，画成虚线 + 空心标记并在图注声明
+    「这是预测值，不是实测」。
+
+    返回 ``{"crossover": T|None, "predicted": [(T, 值), ...], "measured": {序列: 点数},
+    "labels": [图例文本, ...]}``，便于测试与调用方断言，不改变图中任何数值口径。
+    """
+
+    results: list[dict[str, Any]] = []
+    per_dir_rows: list[list[dict[str, Any]]] = []
+    for directory in output_dirs:
+        rows = discover_results(directory, include_smoke=False)
+        per_dir_rows.append(rows)
+        results.extend(rows)
+    series = _three_way_series(results)
+    # 同一 (序列, T) 可能有多次独立运行（重复跑）：画均值 + min–max 误差棒，而不是只取第一条。
+    aggregated: dict[str, list[tuple[int, float]]] = {}
+    yerr: dict[str, dict[int, tuple[float, float]]] = {}
+    runs_per_point: dict[str, dict[int, int]] = {}
+    for key, points in series.items():
+        means, errors, counts = _aggregate_points(points)
+        aggregated[key] = means
+        yerr[key] = errors
+        runs_per_point[key] = counts
+    linear, sdpa, explicit = (
+        aggregated["linear"], aggregated["softmax_sdpa"], aggregated["softmax_explicit"]
+    )
+    measured_lengths = sorted({length for points in aggregated.values() for length, _ in points})
+    if not measured_lengths:
+        raise ValueError("no steady_state_tokens_per_second point found in the given output dirs")
+
+    # 每个目录各自算一遍同目录同 T 的 linear/SDPA 比值：多目录给了同一 T 的重复跑时，
+    # 标注要给出「均值 (min–max)」，而不是只取对结论最有利的那一次。
+    repeat_ratios: dict[int, list[float]] = {}
+    for rows in per_dir_rows:
+        local = _three_way_series(rows)
+        local_linear = {length: statistics.fmean(vals) for length, vals in _group_by_length(local["linear"]).items()}
+        local_sdpa = {length: statistics.fmean(vals) for length, vals in _group_by_length(local["softmax_sdpa"]).items()}
+        for length, value in local_linear.items():
+            other = local_sdpa.get(length)
+            if other is not None and other > 0:
+                repeat_ratios.setdefault(length, []).append(value / other)
+
+    # 外推锚点：predicted_from 及其之前的最后一个实测点（默认 T=4096）；该点之后才是虚线。
+    anchor_points = explicit
+    if explicit and predicted_from is not None:
+        windowed = [(length, value) for length, value in explicit if length <= int(predicted_from)]
+        anchor_points = windowed or explicit
+    predicted = predict_quadratic(anchor_points, measured_lengths) if anchor_points else []
+
+    figure, axis = plt.subplots(figsize=(9.2, 6.4))
+    labels: list[str] = []
+    for label, attention, backend, color, marker in THREE_WAY_STYLES:
+        key = _series_key(attention, backend)
+        points = aggregated[key]
+        if not points:
+            continue
+        lengths_x = [length for length, _ in points]
+        values_y = [value for _, value in points]
+        errors = yerr[key]
+        if errors:
+            lower = [errors.get(length, (0.0, 0.0))[0] for length in lengths_x]
+            upper = [errors.get(length, (0.0, 0.0))[1] for length in lengths_x]
+            axis.errorbar(lengths_x, values_y, yerr=[lower, upper], color=color, marker=marker,
+                          linestyle="-", markersize=6, capsize=3, elinewidth=1, label=label)
+        else:
+            axis.plot(lengths_x, values_y, color=color, marker=marker, linestyle="-",
+                      markersize=6, label=label)
+        labels.append(label)
+    if predicted:
+        anchor = anchor_points[-1]
+        line = [anchor, *predicted]
+        axis.plot([length for length, _ in line], [value for _, value in line],
+                  color="tab:green", marker="^", linestyle="--", markersize=6,
+                  markerfacecolor="white", label=PREDICTED_EXPLICIT_LABEL)
+        labels.append(PREDICTED_EXPLICIT_LABEL)
+        axis.annotate(f"measured up to T={anchor[0]}", xy=anchor, xytext=(-6, 14),
+                      textcoords="offset points", fontsize=8, color="tab:green")
+
+    # 比值先算好：交叉点标注要同时给出「首次越线」与最长 T 处的余量，避免只留一个 6% 噪声级数字。
+    linear_map, sdpa_map = dict(linear), dict(sdpa)
+    ratios: dict[int, float] = {
+        length: linear_map[length] / sdpa_map[length]
+        for length in measured_lengths
+        if length in linear_map and length in sdpa_map
+    }
+    longest = max(ratios) if ratios else None
+
+    crossover = find_throughput_crossover(linear, sdpa)
+    if crossover is not None:
+        axis.axvline(crossover, color="tab:gray", linestyle=":", linewidth=1.2)
+        caption = f"first crossing at T={crossover} ({ratios[crossover]:.2f}×, within noise)"
+        if longest is not None and longest > crossover:
+            caption += f" → {ratios[longest]:.2f}× at T={longest}"
+        axis.annotate(caption, xy=(crossover, sdpa_map[crossover]), xytext=(12, -34),
+                      textcoords="offset points", fontsize=8.5, color="dimgray")
+    else:
+        axis.annotate("no crossover within measured range", xy=(0.02, 0.04),
+                      xycoords="axes fraction", fontsize=8.5, color="dimgray")
+
+    axis.set_xscale("log", base=2)
+    axis.set_yscale("log")
+    axis.set_xticks(measured_lengths)
+    axis.set_xticklabels([str(length) for length in measured_lengths])
+    axis.xaxis.set_minor_locator(NullLocator())
+    axis.set(title="Training throughput vs. sequence length (three attention variants)",
+             xlabel="sequence length T (log2 scale)",
+             ylabel="steady-state training tokens/s (log scale)")
+    axis.grid(alpha=0.3, which="major")
+    axis.legend(fontsize=8, loc="lower left")
+    # 图注拆成多行，避免长文本在固定画布宽度下被裁掉（每个 figure.text 只有一个锚点，不会自动换行）。
+    note_lines = [
+        "tokens/s = steady state (epoch >= 2), identical harness for all runs.",
+        "batch adapts with T: 1024→16, 2048→8, 4096→4, 8192→2, 16384→1.",
+        "blocks adapt too: 4096→64/16, 8192→32/8, 16384→16/4 (train/val).",
+        "Dashed + hollow markers = O(T²) prediction from the last measured explicit point, "
+        "NOT a measurement.",
+        "Explicit attention at T >= 8192 exceeds the 8 GiB device budget.",
+    ]
+    if crossover is not None and longest is not None and longest > crossover:
+        note_lines.append(
+            f"First crossing at T={crossover} ({ratios[crossover]:.2f}×, within run-to-run noise); "
+            f"margin widens to {ratios[longest]:.2f}× at T={longest}."
+        )
+    # 有重复跑时必须披露离散度：图中每个 T 只画一条线（第一条命中的目录），不能只报更有利的那次。
+    repeats = {length: values for length, values in repeat_ratios.items() if len(values) > 1}
+    if repeats:
+        longest_repeat = max(repeats)
+        values = repeats[longest_repeat]
+        mean = statistics.fmean(values)
+        note_lines.append(
+            f"Repeats (independent runs) at T={longest_repeat}: "
+            f"{' / '.join(f'{value:.2f}×' for value in values)} (mean {mean:.2f}×); "
+            f"plotted points come from the first listed directory."
+        )
+    figure.text(0.5, 0.005, "\n".join(note_lines), ha="center", va="bottom",
+                fontsize=7.5, color="tab:gray", linespacing=1.4)
+    figure.tight_layout(rect=(0, 0.23, 1, 1))
+    figure.savefig(Path(path), dpi=160)
+    plt.close(figure)
+    return {
+        "crossover": crossover,
+        "predicted": predicted,
+        "measured": {key: len(points) for key, points in series.items()},
+        "labels": labels,
+    }

@@ -13,15 +13,20 @@ from src.experiment import (
     ATTENTIONS,
     INFERENCE_CACHE_FIGURE,
     INFERENCE_DECODE_FIGURE,
+    PREDICTED_EXPLICIT_LABEL,
     REQUIRED_METRIC_FIELDS,
     SUMMARY_COLUMNS,
+    THREE_WAY_FIGURE,
     adaptive_batch_size,
     discover_results,
+    find_throughput_crossover,
     load_benchmark_rows,
     load_results,
     plot_comparison_curves,
     plot_inference_cache,
     plot_inference_decode,
+    plot_three_way_throughput,
+    predict_quadratic,
     run_directory,
     validate_lengths,
     write_multiseed_summary,
@@ -35,6 +40,101 @@ ROOT = Path(__file__).resolve().parents[1]
 FORMAL_CORPUS = ROOT / "data" / "formal_corpus.txt"
 # 小语料（lab8 的 40 句）：只用于 smoke 与 repeats == 1 的失败路径。
 TINY_CORPUS = ROOT / "data" / "tiny_corpus.txt"
+
+
+# ---------------------------------------------------------------- 三方吞吐图（CPU、合成 metrics）
+
+
+def write_throughput_run(
+    directory: Path, attention: str, length: int, tps: float, backend: str | None = None
+) -> Path:
+    """在 ``directory/<attention>_T<T>`` 写一个最小 metrics.json，供三方吞吐图复用。"""
+
+    run_dir = run_directory(directory, attention, length)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "attention": attention,
+        "max_length": length,
+        "smoke": False,
+        "seed": 42,
+        "steady_state_tokens_per_second": tps,
+    }
+    if backend is not None:
+        payload["softmax_backend"] = backend
+    (run_dir / "metrics.json").write_text(json.dumps(payload), encoding="utf-8")
+    return run_dir
+
+
+def test_find_throughput_crossover_first_crossing():
+    linear = [(1024, 10.0), (2048, 20.0), (4096, 40.0), (8192, 50.0)]
+    softmax = [(1024, 20.0), (2048, 30.0), (4096, 30.0), (8192, 60.0)]
+    # 2048 仍然落后（20 < 30），4096 首次反超（40 > 30）。
+    assert find_throughput_crossover(linear, softmax) == 4096
+
+
+def test_find_throughput_crossover_without_crossing():
+    linear = [(1024, 1.0), (2048, 2.0), (4096, 3.0)]
+    softmax = [(1024, 9.0), (2048, 9.0), (4096, 9.0)]
+    assert find_throughput_crossover(linear, softmax) is None
+    # 长度不齐：只有两边都实测的 T 才参与比较，只有一边的点不算交叉。
+    ragged_linear = [(1024, 1.0), (8192, 99.0)]
+    ragged_softmax = [(1024, 9.0), (2048, 9.0), (4096, 9.0)]
+    assert find_throughput_crossover(ragged_linear, ragged_softmax) is None
+    assert find_throughput_crossover(ragged_linear, [(1024, 9.0), (8192, 9.0)]) == 8192
+    assert find_throughput_crossover([], [(1024, 9.0)]) is None
+
+
+def test_predict_quadratic_scales_with_t_squared():
+    points = [(2048, 6400.0), (4096, 3200.0)]
+    predicted = predict_quadratic(points, [4096, 8192, 16384])
+    assert [length for length, _ in predicted] == [8192, 16384]  # 不外推 <= 最后实测点的 T
+    assert predicted[0][1] == pytest.approx(3200.0 / 4)   # T 翻倍 → ÷ 4
+    assert predicted[1][1] == pytest.approx(3200.0 / 16)  # T 翻四倍 → ÷ 16
+    with pytest.raises(ValueError, match="at least one measured point"):
+        predict_quadratic([], [1024])
+
+
+def test_plot_three_way_throughput_from_synthetic_runs(tmp_path):
+    measured = tmp_path / "measured"
+    explicit_dir = tmp_path / "explicit"
+    for length, linear_tps, softmax_tps in ((1024, 140.0, 220.0), (2048, 270.0, 280.0), (4096, 300.0, 240.0)):
+        write_throughput_run(measured, "linear", length, linear_tps)
+        write_throughput_run(measured, "softmax", length, softmax_tps, backend="sdpa")
+    for length, explicit_tps in ((1024, 200.0), (4096, 60.0)):
+        write_throughput_run(explicit_dir, "softmax", length, explicit_tps, backend="explicit")
+    # 长 T 只有 linear/SDPA 实测（explicit 在该规模上超出显存）。
+    write_throughput_run(measured, "linear", 8192, 310.0)
+    write_throughput_run(measured, "softmax", 8192, 230.0, backend="sdpa")
+    write_throughput_run(measured, "linear", 16384, 305.0)
+    write_throughput_run(measured, "softmax", 16384, 165.0, backend="sdpa")
+
+    figure_path = tmp_path / THREE_WAY_FIGURE
+    summary = plot_three_way_throughput([measured, explicit_dir], figure_path)
+
+    assert figure_path.is_file() and figure_path.stat().st_size > 0
+    # 三条实测线各有点，且都在图例里。
+    assert summary["measured"] == {"linear": 5, "softmax_sdpa": 5, "softmax_explicit": 2}
+    assert summary["labels"][:3] == ["linear", "softmax SDPA", "softmax explicit"]
+    # 2048 仍落后（270 < 280），4096 首次反超（300 > 240）。
+    assert summary["crossover"] == 4096
+    # explicit 从 T=4096 的 60 按 O(T²) 外推到全局最长 T=16384：÷4、÷16。
+    assert [length for length, _ in summary["predicted"]] == [8192, 16384]
+    assert summary["predicted"][0][1] == pytest.approx(60.0 / 4)
+    assert summary["predicted"][1][1] == pytest.approx(60.0 / 16)
+    assert PREDICTED_EXPLICIT_LABEL in summary["labels"]
+
+    # 没有 explicit 数据时不画虚线，也不该报错。
+    no_explicit = plot_three_way_throughput([measured], tmp_path / "no_explicit.png")
+    assert no_explicit["predicted"] == [] and len(no_explicit["labels"]) == 2
+    assert no_explicit["crossover"] == 4096
+
+    # CLI 入口：只画图，不训练（返回空列表即未产生运行）。
+    cli_figure = tmp_path / "cli.png"
+    assert experiment.main([
+        "--three-way-dirs", str(measured), str(explicit_dir),
+        "--three-way-figure", str(cli_figure),
+    ]) == []
+    assert cli_figure.is_file() and cli_figure.stat().st_size > 0
 
 
 def run_matrix(output_dir: Path, *extra: str, lengths=LENGTHS) -> list[dict]:
@@ -285,99 +385,6 @@ def test_multiseed_summary_reports_mean_and_std(tmp_path):
     (tmp_path / "s42" / "softmax_T64" / "metrics.json").write_text(json.dumps(mixed), encoding="utf-8")
     with pytest.raises(ValueError, match="different epochs"):
         write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms2.csv")
-
-
-def test_adaptive_block_count_keeps_repeats_one_for_long_sequences():
-    # 规则本身：不超过基准块数，且不超过语料可容纳的块数。
-    assert adaptive_block_count(262_327, 4096, 128) == 64  # 262 327 // 4096 = 64
-    assert adaptive_block_count(262_327, 2048, 128) == 128
-    assert adaptive_block_count(66_154, 4096, 16) == 16
-    with pytest.raises(ValueError, match="cannot fill one block"):
-        adaptive_block_count(1024, 4096, 128)
-    # 正式数据：T=4096 自动减到 64/16 块，repeats 仍为 1，断言没有被绕过。
-    long_dataset = build_dataset(FORMAL_CORPUS, 4096, require_unique_blocks=True)
-    assert long_dataset.train_blocks.shape == (64, 4096)
-    assert long_dataset.val_blocks.shape == (16, 4096)
-    assert long_dataset.train_repeats == 1 and long_dataset.val_repeats == 1
-    # T=2048 仍是 128/16 块。
-    mid = build_dataset(FORMAL_CORPUS, 2048, require_unique_blocks=True)
-    assert mid.train_blocks.shape == (128, 2048) and mid.val_blocks.shape == (16, 2048)
-    assert mid.train_repeats == 1 and mid.val_repeats == 1
-
-
-def test_adaptive_batch_size_rule():
-    for requested, length, expected in (
-        (16, 128, 16), (16, 512, 16), (16, 1024, 16), (16, 2048, 8), (16, 4096, 4),
-        (16, 8192, 2), (4, 4096, 4), (32, 1024, 16),
-    ):
-        assert adaptive_batch_size(requested, length) == expected
-    with pytest.raises(ValueError):
-        adaptive_batch_size(16, 0)
-
-
-def test_long_sequence_run_records_adapted_batch_and_blocks(tmp_path):
-    # 小规模验证记录路径：请求 batch 32、T=1024 → 实际 16（16384 / 1024）；块数用 --train-blocks 限制。
-    results = experiment.main([
-        "--output-dir", str(tmp_path), "--lengths", "1024", "--epochs", "1", "--max-batches", "1",
-        "--batch-size", "32", "--train-blocks", "2", "--val-blocks", "1",
-        "--device", "cpu", "--corpus", str(FORMAL_CORPUS), *SMALL_MODEL,
-    ])
-    assert len(results) == 2
-    for row in results:
-        assert row["batch_size"] == 16 and row["batch_size_requested"] == 32
-        assert row["batch_size_adapted"] is True
-        assert row["train_blocks"] == 2 and row["val_blocks"] == 1
-        assert row["train_repeats"] == 1 and row["val_repeats"] == 1
-        assert row["steps"] == 1  # 只有 1 个 batch（max-batches=1）
-    # --no-adapt-batch-size 关闭后按请求值记录。
-    closed = experiment.main([
-        "--output-dir", str(tmp_path / "fixed"), "--lengths", "1024", "--epochs", "1",
-        "--max-batches", "1", "--batch-size", "32", "--train-blocks", "2", "--val-blocks", "1",
-        "--no-adapt-batch-size", "--device", "cpu", "--corpus", str(FORMAL_CORPUS), *SMALL_MODEL,
-    ])
-    assert all(row["batch_size"] == 32 and row["batch_size_adapted"] is False for row in closed)
-
-
-def _write_benchmark_csv(path: Path) -> None:
-    header = ("device,precision,torch_version,cuda_version,git_commit,device_name,mode,attention,"
-              "implementation,length,batch_size,new_tokens,first_token_ms,decode_tokens_per_second,"
-              "peak_memory_bytes,attention_cache_bytes")
-    rows = []
-    for batch in (1, 4):
-        for attention in ("linear", "softmax"):
-            for length in (1024, 4096):
-                cache = 8704 * batch if attention == "linear" else 2176 * length * batch
-                for implementation in ("full", "cached"):
-                    cache_bytes = cache if implementation == "cached" else 0
-                    decode = 1000.0 if implementation == "cached" else 800.0
-                    rows.append(
-                        f"cuda,bf16,2.14.1+cu130,13.0,deadbee,RTX,generate,{attention},{implementation},"
-                        f"{length},{batch},64,2.5,{decode},1000000,{cache_bytes}"
-                    )
-    path.write_text("\n".join([header, *rows]) + "\n", encoding="utf-8")
-
-
-def test_inference_plots_from_benchmark_csv(tmp_path):
-    csv_path = tmp_path / "benchmark.csv"
-    _write_benchmark_csv(csv_path)
-    rows = load_benchmark_rows(csv_path)
-    assert len(rows) == 16 and rows[0]["length"] == 1024.0
-    cache_path = plot_inference_cache(rows, tmp_path / INFERENCE_CACHE_FIGURE)
-    decode_path = plot_inference_decode(rows, tmp_path / INFERENCE_DECODE_FIGURE)
-    for path in (cache_path, decode_path):
-        assert path.is_file() and path.stat().st_size > 0
-    assert cache_path.name == "inference_cache.png" and decode_path.name == "inference_decode.png"
-    # 默认 batch=4；显式指定不存在的 batch 要报错。
-    plot_inference_cache(rows, tmp_path / "b1.png", batch=1)
-    with pytest.raises(ValueError, match="not in benchmark csv"):
-        plot_inference_cache(rows, tmp_path / "bad.png", batch=3)
-    # CLI 入口：只画图，不训练。
-    experiment.main([
-        "--inference-csv", str(csv_path), "--inference-plot-dir", str(tmp_path / "figs"),
-        "--cache-batch", "4",
-    ])
-    assert (tmp_path / "figs" / INFERENCE_CACHE_FIGURE).is_file()
-    assert (tmp_path / "figs" / INFERENCE_DECODE_FIGURE).is_file()
 
 
 def test_adaptive_block_count_keeps_repeats_one_for_long_sequences():

@@ -22,11 +22,13 @@ from src.experiment import (
     DEFAULT_LENGTHS,
     INFERENCE_CACHE_FIGURE,
     INFERENCE_DECODE_FIGURE,
+    THREE_WAY_FIGURE,
     load_benchmark_rows,
     load_results,
     plot_inference_cache,
     plot_inference_decode,
     plot_results,
+    plot_three_way_throughput,
     run_experiment,
     validate_lengths,
     write_multiseed_summary,
@@ -80,6 +82,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="推理图的输出目录（默认 docs/results）")
     parser.add_argument("--cache-batch", type=int, default=None,
                         help="推理作图使用的 decode batch（默认 4；不存在时取最大的可用值）")
+    parser.add_argument("--three-way-dirs", type=str, nargs="+", default=None,
+                        help="只画三方吞吐图（linear / softmax SDPA / softmax explicit）："
+                             "给出一个或多个已有实验输出目录，不训练")
+    parser.add_argument("--three-way-figure", type=str, default=f"docs/results/{THREE_WAY_FIGURE}",
+                        help=f"三方吞吐图的输出路径（默认 docs/results/{THREE_WAY_FIGURE}）")
     # 固定超参数（README 锁定的默认值）；暴露为参数只为 smoke / 测试用小模型。
     parser.add_argument("--d-model", type=int, default=DEFAULT_HYPERPARAMS["d_model"])
     parser.add_argument("--num-heads", type=int, default=DEFAULT_HYPERPARAMS["num_heads"])
@@ -137,6 +144,15 @@ def main(argv: list[str] | None = None) -> list[dict]:
         cache_path = plot_inference_cache(rows, plot_dir / INFERENCE_CACHE_FIGURE, batch=args.cache_batch)
         decode_path = plot_inference_decode(rows, plot_dir / INFERENCE_DECODE_FIGURE, batch=args.cache_batch)
         print(f"inference figures -> {cache_path}, {decode_path}")
+        return []
+    if args.three_way_dirs:
+        figure_path = Path(args.three_way_figure)
+        figure_path.parent.mkdir(parents=True, exist_ok=True)
+        summary = plot_three_way_throughput(args.three_way_dirs, figure_path)
+        print(f"three-way throughput figure -> {figure_path}")
+        print(f"measured points: {summary['measured']}")
+        print(f"predicted explicit: {[(t, round(v, 1)) for t, v in summary['predicted']]}")
+        print(f"crossover: {summary['crossover']}")
         return []
     if args.plot_only:
         # 自动发现 output_dir 下所有带 metrics.json 的运行；--lengths 只做过滤；smoke 默认排除。
