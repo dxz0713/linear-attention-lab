@@ -1,0 +1,146 @@
+"""对照实验命令行入口：序列长度 × 注意力类型的运行矩阵、汇总与可视化。
+
+示例：
+    uv run --frozen --extra cu130 python experiment.py --output-dir outputs/experiment --seed 42 \
+        --lengths 128 256 512 1024 --epochs 20
+    uv run --frozen --extra cu130 python experiment.py --smoke --max-batches 2 --epochs 2
+    uv run --frozen --extra cu130 python experiment.py --plot-only
+
+每组运行写入 ``<output-dir>/<attention>_T<T>[_smoke][_mb<n>]/``（history.json、metrics.json、
+training_curves.png、samples.txt、checkpoint.pt）；矩阵跑完后写 ``summary.json``、``summary.csv``、
+``comparison_curves.png`` 与 ``loss_curves_T<T>.png``。已有 metrics.json 的运行默认拒绝覆盖，需 ``--overwrite``。
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from pathlib import Path
+
+from src.experiment import (
+    DEFAULT_HYPERPARAMS,
+    DEFAULT_LENGTHS,
+    load_results,
+    plot_results,
+    run_experiment,
+    validate_lengths,
+    write_summary,
+)
+from src.training import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_CORPUS,
+    DEFAULT_EPOCHS,
+    DEFAULT_SEED,
+    RunDirectoryExistsError,
+)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """解析命令行参数；``argv=None`` 时读取 ``sys.argv``。"""
+
+    parser = argparse.ArgumentParser(
+        description="Linear Attention 复现 - 对照实验（序列长度 × 注意力类型）"
+    )
+    parser.add_argument("--output-dir", type=str, default="outputs/experiment", help="输出根目录")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="随机种子（所有组相同）")
+    # --plot-only 用 --lengths 过滤已有结果，因此默认 None（不筛选）；正式运行在 main 中回退到 DEFAULT_LENGTHS。
+    parser.add_argument("--lengths", type=int, nargs="+", default=None,
+                        help="序列长度 T 列表（默认 128 256 512 1024；每个长度跑 softmax 与 linear 各一次）")
+    parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    parser.add_argument("--max-batches", type=int, default=None, help="每个 epoch 最多训练的 batch 数")
+    parser.add_argument("--smoke", action="store_true", help="只用语料前 8 句并缩小块数")
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="允许覆盖已存在 metrics.json 的运行目录（默认拒绝）")
+    parser.add_argument("--plot-only", action="store_true",
+                        help="不训练，只根据已有 metrics.json / history.json 重画汇总与曲线")
+    parser.add_argument("--corpus", type=str, default=DEFAULT_CORPUS, help="语料文件路径")
+    # 固定超参数（README 锁定的默认值）；暴露为参数只为 smoke / 测试用小模型。
+    parser.add_argument("--d-model", type=int, default=DEFAULT_HYPERPARAMS["d_model"])
+    parser.add_argument("--num-heads", type=int, default=DEFAULT_HYPERPARAMS["num_heads"])
+    parser.add_argument("--num-layers", type=int, default=DEFAULT_HYPERPARAMS["num_layers"])
+    parser.add_argument("--d-ff", type=int, default=DEFAULT_HYPERPARAMS["d_ff"])
+    parser.add_argument("--dropout", type=float, default=DEFAULT_HYPERPARAMS["dropout"])
+    parser.add_argument("--lr", type=float, default=DEFAULT_HYPERPARAMS["lr"])
+    return parser.parse_args(argv)
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    if args.lengths is not None:
+        validate_lengths(args.lengths)
+    for name in ("epochs", "batch_size", "d_model", "num_heads", "num_layers", "d_ff"):
+        if getattr(args, name) <= 0:
+            raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    if args.max_batches is not None and args.max_batches <= 0:
+        raise ValueError("--max-batches must be positive")
+    if not 0.0 <= args.dropout < 1.0:
+        raise ValueError("--dropout must be in [0, 1)")
+    if args.lr <= 0:
+        raise ValueError("--lr must be positive")
+    if args.d_model % args.num_heads != 0:
+        raise ValueError("--d-model must be divisible by --num-heads")
+
+
+def hyperparams(args: argparse.Namespace) -> dict:
+    return {
+        "d_model": args.d_model, "num_heads": args.num_heads, "num_layers": args.num_layers,
+        "d_ff": args.d_ff, "dropout": args.dropout, "lr": args.lr,
+    }
+
+
+def main(argv: list[str] | None = None) -> list[dict]:
+    """运行对照矩阵（或仅重画图），返回每组运行的 metrics 列表（按运行顺序）；可被测试直接调用。"""
+
+    args = parse_args(argv)
+    validate_args(args)
+    if args.plot_only:
+        # 自动发现 output_dir 下所有带 metrics.json 的运行；--lengths 只做过滤。
+        results = load_results(args.output_dir, lengths=args.lengths)
+        write_summary(results, args.output_dir)
+        plot_results(results, args.output_dir)
+        print(f"replotted {len(results)} run(s) in {args.output_dir}")
+        return results
+
+    results = run_experiment(
+        args.output_dir,
+        lengths=args.lengths or DEFAULT_LENGTHS,
+        seed=args.seed,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        max_batches=args.max_batches,
+        smoke=args.smoke,
+        device=args.device,
+        overwrite=args.overwrite,
+        corpus=args.corpus,
+        hyperparams=hyperparams(args),
+    )
+    csv_path = Path(args.output_dir) / "summary.csv"
+    with csv_path.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    print(f"\nsummary ({csv_path}):")
+    header = ("attention,T,final_train_loss,final_val_loss,best_val_loss,"
+              "tokens/s(mean),tokens/s(steady),peak_MiB,steps")
+    print(header)
+    for row in rows:
+        print(",".join([
+            row["attention"], row["max_length"],
+            _fmt(row["final_train_loss"], ".4f"), _fmt(row["final_val_loss"], ".4f"),
+            _fmt(row["best_val_loss"], ".4f"), _fmt(row["mean_tokens_per_second"], ".0f"),
+            _fmt(row["steady_state_tokens_per_second"], ".0f"), _fmt(row["peak_memory_mib"], ".1f"),
+            row["steps"],
+        ]))
+    return results
+
+
+def _fmt(value: str, spec: str) -> str:
+    """CSV 单元格转数字格式；空单元格（null）保持为空。"""
+
+    return f"{float(value):{spec}}" if value not in ("", None) else ""
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RunDirectoryExistsError, FileNotFoundError) as error:
+        raise SystemExit(f"error: {error}") from error

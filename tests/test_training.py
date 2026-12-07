@@ -20,7 +20,15 @@ from src.data import (
     split_sentences,
 )
 from src.models import build_model
-from src.training import PeakMemoryTracker, choose_device, seed_everything, train_model
+from src.training import (
+    PeakMemoryTracker,
+    RunDirectoryExistsError,
+    choose_device,
+    ensure_run_dir_writable,
+    run_name,
+    seed_everything,
+    train_model,
+)
 
 CORPUS = Path(__file__).resolve().parents[1] / "data" / "tiny_corpus.txt"
 METRIC_FIELDS = {
@@ -145,8 +153,42 @@ def test_same_seed_training_is_bitwise_reproducible_on_cpu():
     for name, tensor in model_a.state_dict().items():
         assert torch.equal(tensor, model_b.state_dict()[name]), name
     assert summary_a["peak_memory_bytes"] is None
+    assert summary_a["peak_memory_mib"] is None
     assert summary_a["steps"] == TINY["epochs"] * 2
     assert HISTORY_FIELDS <= set(history_a[0])
+    # 稳态吞吐 = epoch >= 2 的 token 加权平均；全程平均 = 所有 epoch。
+    steady_tokens = history_a[1]["tokens"]
+    assert summary_a["steady_state_tokens_per_second"] == pytest.approx(
+        steady_tokens / history_a[1]["epoch_seconds"]
+    )
+    assert summary_a["mean_tokens_per_second"] == pytest.approx(
+        sum(row["tokens"] for row in history_a) / sum(row["epoch_seconds"] for row in history_a)
+    )
+    assert summary_a["best_val_loss"] == min(row["val_loss"] for row in history_a)
+    assert summary_a["deterministic"] is True
+    assert "git_commit" in summary_a and "timestamp" in summary_a
+    assert summary_a["timestamp"].startswith("20") and "T" in summary_a["timestamp"]
+    # 只有 1 个 epoch 时没有稳态值。
+    single = train_model(
+        "softmax", len(dataset.vocab), dataset.vocab.pad_id,
+        dataset.train_blocks, dataset.val_blocks,
+        max_length=16, device="cpu", seed=7, max_batches=1, log=None,
+        **{**TINY, "epochs": 1},
+    )[2]
+    assert single["steady_state_tokens_per_second"] is None
+
+
+def test_run_name_and_overwrite_protection(tmp_path):
+    assert run_name("softmax", 128) == "softmax_T128"
+    assert run_name("linear", 256, smoke=True) == "linear_T256_smoke"
+    assert run_name("linear", 256, max_batches=3) == "linear_T256_mb3"
+    assert run_name("linear", 256, smoke=True, max_batches=3) == "linear_T256_smoke_mb3"
+    run_dir = tmp_path / "softmax_T128"
+    assert ensure_run_dir_writable(run_dir) == run_dir and run_dir.is_dir()
+    (run_dir / "metrics.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(RunDirectoryExistsError, match="--overwrite"):
+        ensure_run_dir_writable(run_dir)
+    assert ensure_run_dir_writable(run_dir, overwrite=True) == run_dir
 
 
 def test_untrained_models_of_both_kinds_start_near_log_vocab_loss():
@@ -170,7 +212,8 @@ def test_train_main_produces_all_artifacts(attention, tmp_path, capsys):
         "--attention", attention, "--smoke", "--max-batches", "2", "--epochs", "1",
         "--device", "cpu", "--output-dir", str(tmp_path),
     ])
-    out_dir = tmp_path / f"{attention}_T128"
+    out_dir = tmp_path / f"{attention}_T128_smoke_mb2"
+    assert not (tmp_path / f"{attention}_T128").exists()  # smoke 不占用正式运行目录
     for name in ("history.json", "metrics.json", "training_curves.png", "samples.txt", "checkpoint.pt"):
         assert (out_dir / name).is_file() and (out_dir / name).stat().st_size > 0, name
     saved_history = json.loads((out_dir / "history.json").read_text(encoding="utf-8"))
@@ -190,6 +233,23 @@ def test_train_main_produces_all_artifacts(attention, tmp_path, capsys):
     assert checkpoint["model"]["lm_head.weight"].shape[0] == len(checkpoint["vocab"])
     assert 0 < metrics["final_val_loss"] < math.log(len(checkpoint["vocab"])) + 0.5
     assert "epoch 001/1" in capsys.readouterr().out
+    # 已有 metrics.json 时默认拒绝覆盖；--overwrite 才允许重跑。
+    argv = [
+        "--attention", attention, "--smoke", "--max-batches", "2", "--epochs", "1",
+        "--device", "cpu", "--output-dir", str(tmp_path),
+    ]
+    with pytest.raises(RunDirectoryExistsError, match="metrics.json"):
+        train.main(argv)
+    train.main([*argv, "--overwrite"])
+    assert (out_dir / "metrics.json").is_file()
+
+
+def test_train_rejects_max_length_below_two():
+    with pytest.raises(ValueError, match="max-length"):
+        train.main(["--max-length", "1", "--device", "cpu", "--output-dir", "unused"])
+    for args in (["--epochs", "0"], ["--max-batches", "0"], ["--dropout", "1.0"]):
+        with pytest.raises(ValueError):
+            train.main([*args, "--device", "cpu", "--output-dir", "unused"])
 
 
 def test_peak_memory_tracker_on_cpu_returns_none():

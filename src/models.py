@@ -328,7 +328,16 @@ class TinyGPT(nn.Module):
         return self.lm_head(self.final_norm(x))
 
     def loss(self, input_ids: Tensor, attention_mask: Tensor | None = None) -> Tensor:
-        """下一个 token 预测的交叉熵，忽略 padding（``ignore_index=-100``），对有效 token 求均值。"""
+        """下一个 token 预测的交叉熵，对有效 token 求均值（``ignore_index=-100``）。
+
+        标签来源：``labels = input_ids 右移一位``，其中 pad 位置置 -100。显式传入
+        ``attention_mask``（(N, T) 布尔，True 表示该位置的 token 有效）时：
+          - 输入侧用 ``attention_mask[:, :-1]`` 屏蔽无效位置的输入；
+          - 若某个位置的**下一个 token** 被掩掉（``attention_mask[:, 1:]`` 为 False），
+            该位置的 label 也置为 -100，不计入 loss——与「loss 忽略 padding」一致，
+            padding 及被掩掉的 token 既不作为输入，也不作为预测目标。
+        若所有 label 都被忽略，抛出 ValueError。
+        """
 
         inputs, labels, valid = gpt_inputs_and_labels(input_ids, self.pad_id)
         if attention_mask is not None:
@@ -337,6 +346,7 @@ class TinyGPT(nn.Module):
             if attention_mask.dtype != torch.bool:
                 raise TypeError("attention_mask must be boolean")
             valid = valid & attention_mask[:, :-1]
+            labels = labels.masked_fill(~attention_mask[:, 1:], -100)
         if not (labels != -100).any():
             raise ValueError("input_ids contain no valid next-token target")
         logits = self.forward(inputs, valid)

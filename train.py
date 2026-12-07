@@ -5,7 +5,8 @@
     uv run --frozen --extra cu130 python train.py --attention linear --max-length 256
     uv run --frozen --extra cu130 python train.py --smoke --max-batches 2 --epochs 2 --attention linear
 
-产物写入 ``<output-dir>/<attention>_T<max_length>/``：
+产物写入 ``<output-dir>/<attention>_T<max_length>[_smoke][_mb<n>]/``（smoke 与正式运行、
+使用 ``--max-batches`` 的运行互不覆盖；若目录已有 ``metrics.json``，默认拒绝覆盖，需 ``--overwrite``）：
 ``history.json``、``metrics.json``、``training_curves.png``、``samples.txt``、``checkpoint.pt``。
 """
 
@@ -26,7 +27,10 @@ from src.training import (
     DEFAULT_NUM_HEADS,
     DEFAULT_NUM_LAYERS,
     DEFAULT_SEED,
+    SAMPLE_PROMPTS,
     choose_device,
+    ensure_run_dir_writable,
+    run_name,
     save_checkpoint,
     save_curves,
     save_samples,
@@ -35,7 +39,6 @@ from src.training import (
 
 DEFAULT_MAX_LENGTH = 128
 DEFAULT_CORPUS = "data/tiny_corpus.txt"
-SAMPLE_PROMPTS = ("deep learning", "the transformer", "attention")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -61,10 +64,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--corpus", type=str, default=DEFAULT_CORPUS, help="语料文件路径")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="允许覆盖已存在 metrics.json 的运行目录（默认拒绝）")
     return parser.parse_args(argv)
 
 
 def validate_args(args: argparse.Namespace) -> None:
+    if args.max_length < 2:
+        raise ValueError("--max-length must be >= 2 (T=1 cannot build a next-token target)")
     positive_ints = ("max_length", "epochs", "batch_size", "d_model", "num_heads", "num_layers", "d_ff")
     for name in positive_ints:
         if getattr(args, name) <= 0:
@@ -80,7 +87,11 @@ def validate_args(args: argparse.Namespace) -> None:
 
 
 def output_directory(args: argparse.Namespace) -> Path:
-    return Path(args.output_dir) / f"{args.attention}_T{args.max_length}"
+    """``<output-dir>/<attention>_T<T>[_smoke][_mb<n>]``。"""
+
+    return Path(args.output_dir) / run_name(
+        args.attention, args.max_length, smoke=args.smoke, max_batches=args.max_batches
+    )
 
 
 def main(argv: list[str] | None = None):
@@ -88,6 +99,7 @@ def main(argv: list[str] | None = None):
 
     args = parse_args(argv)
     validate_args(args)
+    out_dir = ensure_run_dir_writable(output_directory(args), overwrite=args.overwrite)
     device = choose_device(args.device)
     dataset = build_dataset(args.corpus, args.max_length, seed=args.seed, smoke=args.smoke)
     print(
@@ -115,7 +127,6 @@ def main(argv: list[str] | None = None):
         max_batches=args.max_batches,
     )
 
-    out_dir = output_directory(args)
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics = {
         **summary,

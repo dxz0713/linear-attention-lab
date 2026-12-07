@@ -231,6 +231,37 @@ def test_generate_is_greedy_deterministic(attention):
     assert sampled_a.shape == sampled_b.shape == (2, 11)
 
 
+@pytest.mark.parametrize("attention", ATTENTIONS)
+def test_explicit_attention_mask_drops_masked_targets_from_loss(attention):
+    """显式 attention_mask：被掩掉的下一个 token 不作为预测目标（label 置 -100）。"""
+
+    model = small_model(attention).eval()
+    ids = random_ids(batch=2, length=12, seed=23)
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    mask[0, 4] = False  # 位置 3 的目标被掩掉；位置 4 的输入被掩掉
+    mask[1, 7:] = False
+
+    inputs, labels, valid = gpt_inputs_and_labels(ids, 0)
+    expected_labels = labels.masked_fill(~mask[:, 1:], -100)
+    assert expected_labels[0, 3] == -100 and labels[0, 3] != -100
+    assert (expected_labels[1, 6:] == -100).all()
+    expected_valid = valid & mask[:, :-1]
+    logits = model(inputs, expected_valid)
+    expected = F.cross_entropy(
+        logits.reshape(-1, logits.size(-1)), expected_labels.reshape(-1), ignore_index=-100
+    )
+    torch.testing.assert_close(model.loss(ids, mask), expected, rtol=0, atol=0)
+    # 修改被掩掉的目标 token 不改变 loss；修改有效目标会改变。
+    changed = ids.clone()
+    changed[0, 4] = (changed[0, 4] + 1) % SMALL["vocab_size"]
+    changed[1, 9] = (changed[1, 9] + 1) % SMALL["vocab_size"] + 1
+    torch.testing.assert_close(model.loss(changed, mask), expected, rtol=1e-5, atol=1e-6)
+    changed[0, 5] = (changed[0, 5] + 1) % SMALL["vocab_size"] + 1
+    assert not torch.isclose(model.loss(changed, mask), expected)
+    with pytest.raises(ValueError):
+        model.loss(ids, torch.zeros_like(mask))
+
+
 def test_generate_stops_expanding_after_eos():
     model = small_model("softmax")
     prompt = random_ids(batch=1, length=4, seed=21)

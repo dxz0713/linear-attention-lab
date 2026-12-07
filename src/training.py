@@ -2,10 +2,15 @@
 
 计量约定（对照实验共用）：
   - 计时使用 ``time.perf_counter``，CUDA 设备在起止点都调用 ``torch.cuda.synchronize()``。
-  - 吞吐 = 训练步（前向 + 反向 + 优化器步，以及设备上的指标累加）处理的模型输入 token 数 / 秒；
-    输入 token 数 = ``inputs.numel()``，即 N × (T - 1)（右移一位后送入模型的 token 数，含有效与
-    被忽略的位置；本项目块内无 padding，因此全部有效）。数据搬运与打乱不计入训练步时间，
-    计时区间内不调用 ``.item()`` 等主机同步；第一个 epoch 包含 CUDA 内核的预热开销。
+  - 吞吐 = 训练步处理的模型输入 token 数 / 秒；输入 token 数 = ``inputs.numel()``，
+    即 N × (T - 1)（右移一位后送入模型的 token 数，含有效与被忽略的位置；本项目块内无
+    padding，因此全部有效）。计时区间从设备同步后开始，到下一次同步结束，区间内包含：
+    块索引选取 ``blocks[indices]``、``.to(device)`` 数据搬运、右移、前向、反向、梯度裁剪、
+    优化器步，以及设备上的指标累加。块顺序的打乱（``randperm``）在计时区间之外完成。
+  - 计时区间内没有 CUDA 主机同步：统计量在设备上累加，不调用 ``.item()``；
+    PyTorch 的 AdamW 对 CPU ``state_steps`` 的 ``.item()`` 不触发同步。
+  - 第一个 epoch 包含 CUDA 内核的预热开销，因此除全程加权平均 ``mean_tokens_per_second``
+    外，还记录去掉第 1 个 epoch 的稳态值 ``steady_state_tokens_per_second``（只有 1 个 epoch 时为 None）。
   - 训练 loss 为各 batch loss 的平均，accuracy 为有效 token 上的整体准确率；验证 loss 按
     有效 token 加权。
   - 峰值显存：CUDA 上用 ``torch.cuda.reset_peak_memory_stats()`` / ``max_memory_allocated()``，
@@ -16,8 +21,10 @@ from __future__ import annotations
 
 import platform
 import random
+import subprocess
 import time
 from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -35,13 +42,18 @@ import matplotlib.pyplot as plt  # noqa: E402  (必须在选择 Agg 后端之后
 __all__ = [
     "PeakMemoryTracker",
     "choose_device",
+    "ensure_run_dir_writable",
     "evaluate",
+    "git_commit",
+    "git_dirty",
+    "run_name",
     "save_checkpoint",
     "save_curves",
     "save_samples",
     "seed_everything",
     "train_epoch",
     "train_model",
+    "weighted_tokens_per_second",
 ]
 
 # 与 README 一致的默认超参数。
@@ -55,6 +67,85 @@ DEFAULT_NUM_LAYERS = 2
 DEFAULT_D_FF = 128
 DEFAULT_DROPOUT = 0.1
 MAX_GRAD_NORM = 1.0  # 与 lab8 训练步一致
+DEFAULT_CORPUS = "data/tiny_corpus.txt"
+# train.py 与 experiment.py 共用的生成样例提示词（相同 prompt 才能横向比较）。
+SAMPLE_PROMPTS = ("deep learning", "the transformer", "attention")
+
+
+def run_name(
+    attention: str,
+    max_length: int,
+    *,
+    smoke: bool = False,
+    max_batches: int | None = None,
+) -> str:
+    """单次运行的目录名：``<attention>_T<T>[_smoke][_mb<n>]``。
+
+    smoke 与正式运行即使 T 相同也落在不同目录；使用了 ``--max-batches`` 时追加 ``_mb<n>``。
+    """
+
+    name = f"{attention}_T{max_length}"
+    if smoke:
+        name += "_smoke"
+    if max_batches is not None:
+        name += f"_mb{max_batches}"
+    return name
+
+
+class RunDirectoryExistsError(RuntimeError):
+    """目标运行目录已有 metrics.json 且未显式允许覆盖。"""
+
+
+def ensure_run_dir_writable(run_dir: str | Path, overwrite: bool = False) -> Path:
+    """返回可写的运行目录；若已存在 ``metrics.json`` 且未 ``--overwrite`` 则报错，防止结果被覆盖。"""
+
+    run_dir = Path(run_dir)
+    marker = run_dir / "metrics.json"
+    if marker.exists() and not overwrite:
+        raise RunDirectoryExistsError(
+            f"refusing to overwrite existing run: {marker} (pass --overwrite to allow)"
+        )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
+def git_commit() -> str | None:
+    """当前 HEAD 的短 commit 哈希；不在 git 仓库或 git 不可用时返回 None。"""
+
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    commit = result.stdout.strip()
+    return commit or None
+
+
+def git_dirty() -> bool | None:
+    """工作区是否有未提交改动（``git status --porcelain`` 非空为 True）；取不到时返回 None。"""
+
+    try:
+        result = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return bool(result.stdout.strip())
+
+
+def weighted_tokens_per_second(history: Sequence[dict[str, Any]], *, skip_epochs: int = 0) -> float | None:
+    """按 token 数加权的平均吞吐（tokens/s）；跳过前 ``skip_epochs`` 个 epoch，无 epoch 时返回 None。"""
+
+    rows = history[skip_epochs:]
+    if not rows:
+        return None
+    seconds = sum(float(row["epoch_seconds"]) for row in rows)
+    if seconds <= 0:
+        return None
+    return sum(float(row["tokens"]) for row in rows) / seconds
 
 
 def seed_everything(seed: int) -> None:
@@ -339,11 +430,7 @@ def train_model(
     total_seconds = time.perf_counter() - run_start
     peak_bytes = tracker.peak_bytes()
 
-    mean_tps = (
-        sum(float(row["tokens"]) for row in history) / sum(float(row["epoch_seconds"]) for row in history)
-        if total_seconds > 0
-        else float("nan")
-    )
+    mean_tps = weighted_tokens_per_second(history)
     summary: dict[str, Any] = {
         "attention": attention,
         "max_length": max_length,
@@ -364,17 +451,24 @@ def train_model(
         "steps": int(sum(int(row["steps"]) for row in history)),
         "final_train_loss": float(history[-1]["train_loss"]),
         "final_val_loss": float(history[-1]["val_loss"]),
+        "best_val_loss": float(min(float(row["val_loss"]) for row in history)),
         "final_train_accuracy": float(history[-1]["train_accuracy"]),
         "final_val_accuracy": float(history[-1]["val_accuracy"]),
         "mean_tokens_per_second": mean_tps,
+        "steady_state_tokens_per_second": weighted_tokens_per_second(history, skip_epochs=1),
         "total_train_seconds": sum(float(row["epoch_seconds"]) for row in history),
         "elapsed_seconds": total_seconds,
         "peak_memory_bytes": peak_bytes,
+        "peak_memory_mib": None if peak_bytes is None else peak_bytes / 2**20,
         "device": str(device),
         "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
         "python_version": platform.python_version(),
+        "deterministic": bool(torch.are_deterministic_algorithms_enabled()),
+        "git_commit": git_commit(),
+        "git_dirty": git_dirty(),
+        "timestamp": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
     }
     return model, history, summary
 
