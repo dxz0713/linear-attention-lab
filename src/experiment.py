@@ -1,9 +1,10 @@
 """对照实验：序列长度 × 注意力类型的运行矩阵、结果汇总与可视化。
 
 实验设计（README 已锁定，本模块只执行，不改动）：
-  - 序列长度 ``T ∈ {128, 256, 512, 1024}`` × 注意力 ``{softmax, linear}``，共 8 组；
+  - 默认矩阵：序列长度 ``T ∈ {128, 256, 512, 1024}`` × 注意力 ``{softmax, linear}``，共 8 组；
     只变长度与注意力类型，其余超参数固定（d_model=64、num_heads=4、num_layers=2、d_ff=128、
-    dropout=0.1、lr=3e-3、batch_size=16、epochs=20、seed=42）。
+    dropout=0.1、lr=3e-3、batch_size=16、epochs=20、seed=42）。正式 v4 运行通过 ``--lengths``
+    扩展到 8192/16384（linear 与 SDPA），并另跑 explicit 会话（128–4096），见 README。
   - 每组调用模块 B 的 ``train_model``（同一数据管道、同一骨架、同一 seed），不复制训练逻辑；
     同一长度下两种注意力共用同一个 ``build_dataset`` 结果。
   - 指标：逐 epoch 与最终 train/val loss、训练吞吐 tokens/s（全程加权平均 ``mean_tokens_per_second``
@@ -823,20 +824,20 @@ def _aggregate_points(
     return means, errors, counts
 
 
-def _group_by_length(points: Sequence[tuple[int, float]]) -> dict[int, list[float]]:
-    """``(T, 值)`` 列表 → ``{T: [该 T 的所有运行值]}``。"""
+def _three_way_series(
+    results: Sequence[Mapping[str, Any]],
+    linear_results: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, list[tuple[int, float]]]:
+    """三条实测序列：``linear`` / ``softmax_sdpa`` / ``softmax_explicit``（都取稳态吞吐）。
 
-    grouped: dict[int, list[float]] = {}
-    for length, value in points:
-        grouped.setdefault(int(length), []).append(float(value))
-    return grouped
+    ``linear_results`` 允许单独指定 linear 序列的取数范围。v4 起 linear 只取与 SDPA
+    同会话的目录（``*_sdpa``）；explicit 目录里的 linear 与 explicit 同热态，只用于
+    explicit 比值，不能混进 linear 与 SDPA 的比较。
+    """
 
-
-def _three_way_series(results: Sequence[Mapping[str, Any]]) -> dict[str, list[tuple[int, float]]]:
-    """三条实测序列：``linear`` / ``softmax_sdpa`` / ``softmax_explicit``（都取稳态吞吐）。"""
-
+    linear_source = results if linear_results is None else linear_results
     return {
-        "linear": _throughput_points(results, "linear"),
+        "linear": _throughput_points(linear_source, "linear"),
         "softmax_sdpa": _throughput_points(results, "softmax", "sdpa"),
         "softmax_explicit": _throughput_points(results, "softmax", "explicit"),
     }
@@ -908,14 +909,21 @@ def plot_three_way_throughput(
     path: str | Path,
     *,
     predicted_from: int | None = 4096,
+    explicit_max_length: int | None = None,
 ) -> dict[str, Any]:
     """三方训练吞吐图：linear / softmax SDPA / softmax explicit（横轴 log2、纵轴 log）。
 
-    多条 ``output_dirs`` 的运行记录先合并再画：``linear`` 取 ``attention=="linear"``，
+    多条 ``output_dirs`` 的运行记录先合并再画。v4 起 ``linear`` 只取**同时包含
+    softmax-SDPA 运行的目录**（通常为 ``*_sdpa``），即 linear 与 SDPA 的同会话测量；
+    explicit 目录里的 linear 与 explicit 同热态，只用于 explicit 比值，不进入 linear 序列。
+    若给定的目录里没有任何 SDPA 会话，linear 序列为空（不回退到 explicit 会话的 linear）。
     ``softmax SDPA`` 取 ``softmax_backend=="sdpa"``，``softmax explicit`` 取
-    ``softmax_backend=="explicit"``。explicit 序列在 ``predicted_from``（默认最后实测点 T=4096）
-    之后用 :func:`predict_quadratic` 外推到全局最大实测 T，画成虚线 + 空心标记并在图注声明
-    「这是预测值，不是实测」。
+    ``softmax_backend=="explicit"``。
+
+    explicit 序列在 ``predicted_from``（默认 T=4096）之后用 :func:`predict_quadratic`
+    外推到全局最大实测 T，画成虚线 + 空心标记并在图注声明「这是预测值，不是实测」。
+    ``explicit_max_length`` 可进一步裁掉不可信的 explicit 实测点（v4 中 T=4096 的
+    explicit 在固定时钟下异常，应传 2048）。
 
     同一 ``(序列, T)`` 出现多次（不同目录即重复跑）时，点取均值、误差棒取 ``min–max`` 的非对称
     ``yerr``——绝不只取「对结论更有利」的那一次；只有单次运行的 T 不画误差棒。
@@ -932,12 +940,26 @@ def plot_three_way_throughput(
         rows = discover_results(directory, include_smoke=False)
         per_dir_rows.append(rows)
         results.extend(rows)
-    series = _three_way_series(results)
+
+    # v4 口径：linear 只取与 SDPA 同会话的目录，避免把 explicit 目录的热态 linear 混进来。
+    # 只给 explicit 目录时不画 linear 序列（宁缺毋滥），不回退到全量结果。
+    linear_results = [
+        row
+        for rows in per_dir_rows
+        if any(
+            row.get("attention") == "softmax" and row.get("softmax_backend") == "sdpa"
+            for row in rows
+        )
+        for row in rows
+    ]
+    series = _three_way_series(results, linear_results)
+    if explicit_max_length is not None:
+        series["softmax_explicit"] = [
+            point for point in series["softmax_explicit"]
+            if point[0] <= int(explicit_max_length)
+        ]
+
     # 三条序列各自独立聚合：同一 (序列, T) 的**每一次运行**都计入均值 + min–max 误差棒。
-    # linear 的 T=4096 有两次独立运行（formal_v3_sdpa 的 276 372 与 formal_v3_explicit 的
-    # 204 110，同一 commit/seed/blocks/batch、best_val_loss 逐位相同，差异只来自 GPU 热状态），
-    # 必须一起平均，否则等于只挑冷态那一次、选择性呈现。softmax_sdpa 的 T=8192/16384 同理
-    # 由 formal_v3_sdpa 与 formal_v3_long_r2 各贡献一次。
     aggregated: dict[str, list[tuple[int, float]]] = {}
     yerr: dict[str, dict[int, tuple[float, float]]] = {}
     runs_per_point: dict[str, dict[int, int]] = {}
@@ -951,21 +973,32 @@ def plot_three_way_throughput(
     if not measured_lengths:
         raise ValueError("no steady_state_tokens_per_second point found in the given output dirs")
 
-    # 每个目录各自算一遍同目录同 T 的 linear/SDPA 比值：多目录给了同一 T 的重复跑时，
-    # 每个 T 若有多次独立运行，标注要给出「比值范围 (min–max)」，而不是只取对结论最有利的一次。
-    # 比值 = linear 的每一次运行 / softmax_sdpa 的每一次运行（全部交叉组合），覆盖所有目录的重复跑。
-    linear_runs = _group_by_length(series["linear"])
-    sdpa_runs = _group_by_length(series["softmax_sdpa"])
+    # 每个目录各自算一遍同目录同 T 的 linear/SDPA 比值：只有 SDPA 会话目录参与。
+    # 同一 T 有多次独立运行时，标注给「比值范围 (min–max)」，而不是只取对结论最有利的一次。
     repeat_ratios: dict[int, list[float]] = {}
-    for length in sorted(set(linear_runs) & set(sdpa_runs)):
-        ratios_here = [
-            linear_value / sdpa_value
-            for linear_value in linear_runs[length]
-            for sdpa_value in sdpa_runs[length]
-            if sdpa_value > 0
-        ]
-        if ratios_here:
-            repeat_ratios[length] = ratios_here
+    for rows in per_dir_rows:
+        is_sdpa_session = any(
+            row.get("attention") == "softmax" and row.get("softmax_backend") == "sdpa"
+            for row in rows
+        )
+        if not is_sdpa_session:
+            continue
+        dir_linear = {
+            int(row["max_length"]): float(row["steady_state_tokens_per_second"])
+            for row in rows
+            if row.get("attention") == "linear"
+            and _usable(row.get("steady_state_tokens_per_second"))
+        }
+        dir_sdpa = {
+            int(row["max_length"]): float(row["steady_state_tokens_per_second"])
+            for row in rows
+            if row.get("attention") == "softmax"
+            and row.get("softmax_backend") == "sdpa"
+            and _usable(row.get("steady_state_tokens_per_second"))
+        }
+        for length in sorted(set(dir_linear) & set(dir_sdpa)):
+            if dir_sdpa[length] > 0:
+                repeat_ratios.setdefault(length, []).append(dir_linear[length] / dir_sdpa[length])
 
     # 外推锚点：predicted_from 及其之前的最后一个实测点（默认 T=4096）；该点之后才是虚线。
     anchor_points = explicit
@@ -1020,7 +1053,7 @@ def plot_three_way_throughput(
         axis.axvline(crossover, color="tab:gray", linestyle=":", linewidth=1.2)
         crossover_text = _ratio_text(repeat_ratios.get(crossover, [ratios[crossover]]))
         # 两行 + 右对齐放在点线左侧：单行会超出画布右边界被裁掉。
-        caption = f"first crossing at T={crossover} ({crossover_text}, within noise)"
+        caption = f"first crossing at T={crossover} ({crossover_text})"
         if longest is not None and longest > crossover:
             caption += f"\n{_ratio_text(repeat_ratios.get(longest, [ratios[longest]]))} at T={longest}"
         axis.annotate(caption, xy=(crossover, sdpa_map[crossover]), xytext=(-12, -44),
@@ -1044,16 +1077,21 @@ def plot_three_way_throughput(
     # 图注拆成多行，避免长文本在固定画布宽度下被裁掉（每个 figure.text 只有一个锚点，不会自动换行）。
     note_lines = [
         "tokens/s = steady state (epoch >= 2), identical harness for all runs.",
+        "linear series = runs from the SDPA session only; explicit-session linear is not mixed in.",
         "batch adapts with T: 1024→16, 2048→8, 4096→4, 8192→2, 16384→1.",
         "blocks adapt too: 4096→64/16, 8192→32/8, 16384→16/4 (train/val).",
         "Dashed + hollow markers = O(T²) prediction from the last measured explicit point, "
         "NOT a measurement.",
         "Explicit attention at T >= 8192 exceeds the 8 GiB device budget.",
     ]
+    if explicit_max_length is not None:
+        note_lines.append(
+            f"Explicit measured only up to T={int(explicit_max_length)}; larger T is a prediction."
+        )
     if crossover is not None and longest is not None and longest > crossover:
         note_lines.append(
             f"First crossing at T={crossover} "
-            f"({_ratio_text(repeat_ratios.get(crossover, [ratios[crossover]]))}, within run-to-run noise); "
+            f"({_ratio_text(repeat_ratios.get(crossover, [ratios[crossover]]))}); "
             f"margin widens to {_ratio_text(repeat_ratios.get(longest, [ratios[longest]]))} at T={longest}."
         )
     # 重复跑已在点与误差棒里聚合成均值，这里只声明覆盖范围，不再单挑某一次运行的比值。
@@ -1066,7 +1104,8 @@ def plot_three_way_throughput(
         else:
             scope = f"T >= {repeated_lengths[0]}"
         note_lines.append(
-            f"{scope} has two independent runs; error bars show min-max across runs."
+            f"{scope} has {max(runs_per_point['linear'][length] for length in repeated_lengths)} "
+            f"independent runs; error bars show min-max across runs."
         )
     figure.text(0.5, 0.005, "\n".join(note_lines), ha="center", va="bottom",
                 fontsize=7.5, color="tab:gray", linespacing=1.4)

@@ -172,31 +172,67 @@ def test_plot_three_way_throughput_without_repeats_has_no_error_bars(tmp_path):
     assert summary["crossover"] is None  # 100 < 200，未交叉
 
 
-def test_three_way_aggregates_repeats_across_dirs_not_just_cold_run(tmp_path):
-    # 复刻真实布局：linear 的 T=4096 在 sdpa 目录（冷态，快）与 explicit 目录（热态，慢）
-    # 各出现一次，配置相同、仅吞吐因 GPU 热状态不同。若只取冷态那一次（快值）会把比值算成
-    # >1、交叉点错判到 4096；正确做法是取两次均值，交叉点落在长 T。
+def test_three_way_uses_only_sdpa_session_linear_and_first_crossing_at_4096(tmp_path):
+    # v4 口径：linear 只取 SDPA 会话（同会话、同热态配对）。explicit 目录中同配置的
+    # linear（热态、偏慢）只能用于 explicit 比值，绝不能平均进 linear 与 SDPA 的比较。
     sdpa_dir = tmp_path / "sdpa"
     explicit_dir = tmp_path / "explicit"
-    # T=4096：linear 两次运行（sdpa 目录冷态 300、explicit 目录热态 180，均值 240），
-    #          sdpa 240（只有 sdpa 目录一组）。
     write_throughput_run(sdpa_dir, "linear", 4096, 300.0)
     write_throughput_run(sdpa_dir, "softmax", 4096, 240.0, backend="sdpa")
-    write_throughput_run(explicit_dir, "linear", 4096, 180.0)
+    write_throughput_run(explicit_dir, "linear", 4096, 180.0)  # explicit 会话热态
     write_throughput_run(explicit_dir, "softmax", 4096, 60.0, backend="explicit")
-    # T=8192：linear 310、sdpa 230，只有 sdpa 目录（explicit 目录不测长序列）。
     write_throughput_run(sdpa_dir, "linear", 8192, 310.0)
     write_throughput_run(sdpa_dir, "softmax", 8192, 230.0, backend="sdpa")
+    write_throughput_run(sdpa_dir, "linear", 16384, 305.0)
+    write_throughput_run(sdpa_dir, "softmax", 16384, 165.0, backend="sdpa")
 
-    summary = plot_three_way_throughput([sdpa_dir, explicit_dir], tmp_path / "real.png")
+    summary = plot_three_way_throughput([sdpa_dir, explicit_dir], tmp_path / "v4.png")
 
-    # T=4096 的 linear 两次运行一起平均：(300 + 180) / 2 = 240 == sdpa 240 → 比值 1.0，不反超。
-    assert summary["runs_per_point"]["linear"][4096] == 2
-    assert summary["series"]["linear"] == [(4096, pytest.approx(240.0)), (8192, 310.0)]
-    # 误差棒 = [mean - min, max - mean] = [60, 60]
-    assert summary["yerr"]["linear"][4096] == (pytest.approx(60.0), pytest.approx(60.0))
-    # 交叉点应落在 8192（4096 均值 240 == sdpa 240，不 >），而非被冷态值误导到 4096。
-    assert summary["crossover"] == 8192
+    # explicit 目录的 linear 没有进入 linear 序列：T=4096 只有 1 次运行、值为 300。
+    assert summary["runs_per_point"]["linear"][4096] == 1
+    assert summary["series"]["linear"] == [
+        (4096, pytest.approx(300.0)), (8192, pytest.approx(310.0)), (16384, pytest.approx(305.0)),
+    ]
+    assert 4096 not in summary["yerr"]["linear"]
+    # 300 > 240：T=4096 首次反超（不再被热态 180 拉低到 8192）。
+    assert summary["crossover"] == 4096
+    # explicit 序列不受影响。
+    assert summary["series"]["softmax_explicit"] == [(4096, pytest.approx(60.0))]
+
+    # 只给 explicit 目录时不回退到其中的 linear：linear 序列为空。
+    explicit_only = plot_three_way_throughput([explicit_dir], tmp_path / "explicit_only.png")
+    assert explicit_only["series"]["linear"] == []
+    assert explicit_only["crossover"] is None
+
+
+def test_three_way_explicit_max_length_clips_points_and_moves_prediction_anchor(tmp_path):
+    sdpa_dir = tmp_path / "sdpa"
+    explicit_dir = tmp_path / "explicit"
+    for length, linear_tps, sdpa_tps, explicit_tps in (
+        (1024, 100.0, 200.0, 150.0),
+        (2048, 300.0, 400.0, 45.0),
+        (4096, 305.0, 240.0, 11.0),  # v4 锁频下的异常点：应被裁剪，不进入实测
+    ):
+        write_throughput_run(sdpa_dir, "linear", length, linear_tps)
+        write_throughput_run(sdpa_dir, "softmax", length, sdpa_tps, backend="sdpa")
+        write_throughput_run(explicit_dir, "softmax", length, explicit_tps, backend="explicit")
+
+    summary = plot_three_way_throughput(
+        [sdpa_dir, explicit_dir], tmp_path / "clipped.png", explicit_max_length=2048)
+
+    assert [length for length, _ in summary["series"]["softmax_explicit"]] == [1024, 2048]
+    assert 4096 not in summary["series"]["softmax_explicit"]
+    # 外推锚点变为裁剪后的最后实测点 T=2048：45 / 4 = 11.25 @4096。
+    assert [length for length, _ in summary["predicted"]] == [4096]
+    assert summary["predicted"][0][1] == pytest.approx(45.0 / 4)
+
+    # CLI：--three-way-explicit-max 传给绘图函数，图能生成。
+    cli_figure = tmp_path / "cli_clipped.png"
+    assert experiment.main([
+        "--three-way-dirs", str(sdpa_dir), str(explicit_dir),
+        "--three-way-figure", str(cli_figure), "--three-way-explicit-max", "2048",
+    ]) == []
+    assert cli_figure.is_file() and cli_figure.stat().st_size > 0
 
 
 def run_matrix(output_dir: Path, *extra: str, lengths=LENGTHS) -> list[dict]:
@@ -373,6 +409,8 @@ def test_length_validation():
         experiment.main(["--output-dir", "unused", "--lengths", "1", "--device", "cpu"])
     with pytest.raises(ValueError, match="divisible"):
         experiment.main(["--output-dir", "unused", "--d-model", "18", "--num-heads", "4", "--device", "cpu"])
+    with pytest.raises(ValueError, match="three-way-explicit-max"):
+        experiment.main(["--output-dir", "unused", "--three-way-explicit-max", "1", "--device", "cpu"])
 
 
 def test_formal_runs_keep_repeats_one_but_reduce_blocks(tmp_path):

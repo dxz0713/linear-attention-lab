@@ -87,6 +87,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "给出一个或多个已有实验输出目录，不训练")
     parser.add_argument("--three-way-figure", type=str, default=f"docs/results/{THREE_WAY_FIGURE}",
                         help=f"三方吞吐图的输出路径（默认 docs/results/{THREE_WAY_FIGURE}）")
+    parser.add_argument("--three-way-explicit-max", type=int, default=None,
+                        help="只保留 <= 该长度的 explicit 实测点，之后按 O(T²) 外推"
+                             "（v4 用 2048：T=4096 的 explicit 在锁频下异常，不采用）")
     # 固定超参数（README 锁定的默认值）；暴露为参数只为 smoke / 测试用小模型。
     parser.add_argument("--d-model", type=int, default=DEFAULT_HYPERPARAMS["d_model"])
     parser.add_argument("--num-heads", type=int, default=DEFAULT_HYPERPARAMS["num_heads"])
@@ -110,6 +113,8 @@ def validate_args(args: argparse.Namespace) -> None:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
     if args.max_batches is not None and args.max_batches <= 0:
         raise ValueError("--max-batches must be positive")
+    if args.three_way_explicit_max is not None and args.three_way_explicit_max < 2:
+        raise ValueError("--three-way-explicit-max must be >= 2")
     if not 0.0 <= args.dropout < 1.0:
         raise ValueError("--dropout must be in [0, 1)")
     if args.lr <= 0:
@@ -148,7 +153,10 @@ def main(argv: list[str] | None = None) -> list[dict]:
     if args.three_way_dirs:
         figure_path = Path(args.three_way_figure)
         figure_path.parent.mkdir(parents=True, exist_ok=True)
-        summary = plot_three_way_throughput(args.three_way_dirs, figure_path)
+        summary = plot_three_way_throughput(
+            args.three_way_dirs, figure_path,
+            explicit_max_length=args.three_way_explicit_max,
+        )
         print(f"three-way throughput figure -> {figure_path}")
         print(f"measured points: {summary['measured']}")
         print(f"predicted explicit: {[(t, round(v, 1)) for t, v in summary['predicted']]}")
