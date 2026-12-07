@@ -517,33 +517,51 @@ def plot_results(results: Sequence[Mapping[str, Any]], output_dir: str | Path) -
     return path
 
 
+def _softmax_label(results: Sequence[Mapping[str, Any]]) -> str:
+    """softmax 序列的图例/标题标签：按 ``softmax_backend`` 区分 SDPA 与 explicit。
+
+    全部为 ``sdpa`` → ``softmax SDPA``；全部为 ``explicit`` → ``softmax explicit``；
+    混合、字段缺失或没有 softmax 行 → 通用 ``softmax``。
+    """
+
+    backends = {row.get("softmax_backend") for row in results if row.get("attention") == "softmax"}
+    if backends == {"sdpa"}:
+        return "softmax SDPA"
+    if backends == {"explicit"}:
+        return "softmax explicit"
+    return "softmax"
+
+
 def plot_comparison_curves(results: Sequence[Mapping[str, Any]], path: str | Path) -> Path:
     """三个面板（x 轴为序列长度 T）：最终 train/val loss、tokens/s（全程平均与稳态）、峰值显存 MiB。
 
     每条曲线按注意力类型区分（颜色/标记），实线为 train 或全程平均，虚线为 val 或稳态值。
+    softmax 的图例/标题按 ``softmax_backend`` 标成 ``softmax SDPA`` / ``softmax explicit``。
     null/NaN 的点被跳过，并在图注中注明。
     """
 
     lengths = sorted({int(row["max_length"]) for row in results})
     position = {length: index for index, length in enumerate(lengths)}
+    softmax_label = _softmax_label(results)
     figure, axes = plt.subplots(1, 3, figsize=(17, 4.8))
 
     for attention in ATTENTIONS:
+        display = softmax_label if attention == "softmax" else attention
         color, marker = ATTENTION_STYLE[attention]["color"], ATTENTION_STYLE[attention]["marker"]
         for split in ("train", "val"):
             points = _series(results, attention, f"final_{split}_loss")
             axes[0].plot([position[t] for t, _ in points], [y for _, y in points], marker=marker, color=color,
-                         linestyle=LINE_STYLE[split], label=f"{attention} {split}")
-        for field, label, line in (
+                         linestyle=LINE_STYLE[split], label=f"{display} {split}")
+        for field, series_name, line in (
             ("mean_tokens_per_second", "mean (all epochs)", "mean"),
             ("steady_state_tokens_per_second", "steady state (epoch >= 2)", "steady"),
         ):
             points = _series(results, attention, field)
             axes[1].plot([position[t] for t, _ in points], [y for _, y in points], marker=marker, color=color,
-                         linestyle=LINE_STYLE[line], label=f"{attention} {label}")
+                         linestyle=LINE_STYLE[line], label=f"{display} {series_name}")
         points = _series(results, attention, "peak_memory_mib")
         axes[2].plot([position[t] for t, _ in points], [y for _, y in points], marker=marker, color=color,
-                     label=attention)
+                     label=display)
 
     axes[0].set(title="Final cross-entropy by sequence length", ylabel="cross-entropy (lower is better)")
     axes[1].set(title="Training throughput by sequence length", ylabel="tokens/s (higher is better)")
@@ -564,7 +582,7 @@ def plot_comparison_curves(results: Sequence[Mapping[str, Any]], path: str | Pat
         axes[2].text(0.02, 0.02, "\n".join(notes), ha="left", va="bottom", transform=axes[2].transAxes,
                      fontsize=8, color="tab:gray")
     figure.suptitle(
-        "softmax vs linear attention — same corpus split, seed and hyperparameters; "
+        f"{softmax_label} vs linear attention — same corpus split, seed and hyperparameters; "
         "each T pairs the two attention types"
     )
     # 口径说明放进图注：吞吐的定义、稳态值的含义、x 轴等距而非按比例。
@@ -594,6 +612,7 @@ def plot_loss_curves(
     if not results:
         raise ValueError("no runs to plot")
     length = int(results[0]["max_length"])
+    softmax_label = _softmax_label(results)
     figure, axis = plt.subplots(figsize=(7.5, 4.8))
     for attention in ATTENTIONS:
         rows = [row for row in results if row["attention"] == attention]
@@ -604,11 +623,13 @@ def plot_loss_curves(
             history_path = Path(base_dir) / Path(rows[0]["output_dir"]).name / "history.json"
         history = json.loads(history_path.read_text(encoding="utf-8"))
         epochs = [int(row["epoch"]) for row in history]
+        display = softmax_label if attention == "softmax" else attention
         color, marker = ATTENTION_STYLE[attention]["color"], ATTENTION_STYLE[attention]["marker"]
         for split in ("train", "val"):
             axis.plot(epochs, [float(row[f"{split}_loss"]) for row in history], marker=marker, markersize=4,
-                      color=color, linestyle=LINE_STYLE[split], label=f"{attention} {split}")
-    axis.set(title=f"Cross-entropy per epoch at T={length}", xlabel="epoch", ylabel="cross-entropy")
+                      color=color, linestyle=LINE_STYLE[split], label=f"{display} {split}")
+    axis.set(title=f"Cross-entropy per epoch at T={length} — {softmax_label} vs linear",
+             xlabel="epoch", ylabel="cross-entropy")
     axis.xaxis.set_major_locator(MaxNLocator(integer=True))
     axis.grid(alpha=0.3)
     axis.legend()

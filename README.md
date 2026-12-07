@@ -156,7 +156,7 @@ uv run --frozen --extra cu130 python experiment.py   --inference-csv outputs/ben
 ### RTX 4060 模型优化验收
 
 ```powershell
-uv run --frozen --extra cu130 pytest -q                 # 150 passed（10 项 CUDA 真实执行）
+uv run --frozen --extra cu130 pytest -q                 # 151 passed（10 项 CUDA 真实执行）
 uv run --frozen --extra cu130 pytest -q -m cuda -rs     # 10 passed
 uv run --frozen --extra cu130 python experiment.py --plot-only --output-dir outputs/formal_v4_paired/r1_sdpa
 ```
@@ -165,7 +165,7 @@ uv run --frozen --extra cu130 python experiment.py --plot-only --output-dir outp
 
 训练默认启用块长 32 的线性核和 SDPA softmax，CUDA 自动选择 BF16 混合精度并启用 fused AdamW。可用 `--precision fp32` 对比全精度，用 `--linear-kernel prefix --chunk-size 64` 和 `--softmax-backend explicit` 选择历史注意力实现。正常生成默认启用缓存，调用 `generate(..., use_cache=False)` 可对照全前缀。
 
-**当前有效结果**：`2a55eab` 上的 v4 三轮 84 组（锁频、同会话配对）。`fcff8ae`（v1）、`df6fbe3`/`f4c80f2`（v2）、`c3e69a3`/`2a55eab`（v3）的旧数值只用于版本沿革，不进入任何结论。`uv run --frozen --extra cu130 pytest -q` 为 **150 passed**，其中 10 项 CUDA 测试真实执行；`pytest -q -m cuda -rs` 为 10 passed。曲线图与 CSV 见 [`docs/results/`](docs/results/)，原始输出目录 `outputs/formal_v4_paired/r{1,2,3}_{sdpa,explicit}`（被 gitignore）。
+**当前有效结果**：`2a55eab` 上的 v4 三轮 84 组（锁频、同会话配对）。`fcff8ae`（v1）、`df6fbe3`/`f4c80f2`（v2）、`c3e69a3`/`2a55eab`（v3）的旧数值只用于版本沿革，不进入任何结论。`uv run --frozen --extra cu130 pytest -q` 为 **151 passed**，其中 10 项 CUDA 测试真实执行；`pytest -q -m cuda -rs` 为 10 passed。曲线图与 CSV 见 [`docs/results/`](docs/results/)（SDPA 组与 explicit 组分开，见结果章节），原始输出目录 `outputs/formal_v4_paired/r{1,2,3}_{sdpa,explicit}`（被 gitignore）。
 
 ## 实验计划
 
@@ -211,6 +211,13 @@ uv run --frozen --extra cu130 python experiment.py --plot-only --output-dir outp
 ### 正式对照实验结果（v4，2026-12-07，RTX 4060 Laptop 8GB，torch 2.14.1+cu130 / CUDA 13.0，`2a55eab`）
 
 v4 是当前唯一有效的正式结果：SM 锁 2550 MHz、mem 锁 8001 MHz，完整跑 3 轮（r1/r2/r3），每轮两个会话——`*_sdpa`（linear + softmax SDPA，T=128–16384，16 组）与 `*_explicit`（linear + softmax explicit，T=128–4096，12 组），共 **84 组**；每组 20 epoch，未使用 `--max-batches`。吞吐取去掉第 1 个 epoch 的稳态值；**比值一律用同一会话、同一 T 的相邻运行相除**，表中数值为三轮中位数。逐组明细见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv)（84 行），比值见 [`docs/results/summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)；曲线见 [`docs/results/comparison_curves.png`](docs/results/comparison_curves.png)（来自 r1_sdpa）与 [`docs/results/three_way_throughput.png`](docs/results/three_way_throughput.png)（6 个 v4 目录，`--three-way-explicit-max 2048`：explicit 只画到 2048，之后为虚线 O(T²) 预测）。图中点/标注为每 T 三轮均值、误差棒 min–max；本页表格与 CSV 为中位数。
+
+**两组独立对比图**（均取 r1 代表轮；linear/explicit 的 loss 轨迹三轮逐位相同、SDPA 相对差 ≤0.11%，r1 曲线可代表整体）：
+
+- **SDPA 组**：[`comparison_curves.png`](docs/results/comparison_curves.png)（loss / 吞吐 / 显存三面板）与 `docs/results/loss_curves_T{128,256,512,1024,2048,4096,8192,16384}.png`（8 张逐 epoch 曲线，如 [`loss_curves_T4096.png`](docs/results/loss_curves_T4096.png)），图例与标题标为 `softmax SDPA vs linear`。
+- **explicit 组**：[`comparison_curves_explicit.png`](docs/results/comparison_curves_explicit.png)（吞吐面板只到 T=2048）与 `docs/results/loss_curves_T{128,256,512,1024,2048,4096}_explicit.png`（6 张，如 [`loss_curves_T4096_explicit.png`](docs/results/loss_curves_T4096_explicit.png)），图例与标题标为 `softmax explicit vs linear`。
+
+两组分开画而不是合并成一张：SDPA 与 explicit 是不同后端、且来自不同会话（`r*_sdpa` vs `r*_explicit`），explicit 显式物化 $T\times T$ 矩阵的成本比 SDPA 高一个量级；explicit T=4096 的吞吐在锁频下异常、按下方口径不采用，因此 **explicit 吞吐图止于 2048**。但 T=4096 的 **loss 轨迹有效**，保留在 explicit loss 图中——并非漏画。
 
 | T | batch（块数 tr/val） | softmax SDPA | softmax explicit | linear | linear/SDPA（三轮） | linear/explicit |
 | --- | --- | --- | --- | --- | --- | --- |

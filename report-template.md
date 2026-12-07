@@ -67,7 +67,7 @@
     --inference-plot-dir docs/results --cache-batch 4
   ```
 
-- 测试：`uv run --frozen --extra cu130 pytest -q` → **150 passed**，其中 10 项 CUDA 测试在 GPU 上真实执行；`pytest -q -m cuda -rs` → 10 passed。cached 与 full 生成逐 token 一致由 `tests/test_models.py` 的 `torch.equal` 断言覆盖；`repeats == 1` 与块数自适应由 `tests/test_experiment.py` 覆盖（含「小语料 + T=4096 必须报错」的反例）；v4 口径（explicit 目录的 linear 不进入 linear 序列、`--three-way-explicit-max` 裁剪）由新增测试覆盖。
+- 测试：`uv run --frozen --extra cu130 pytest -q` → **151 passed**，其中 10 项 CUDA 测试在 GPU 上真实执行；`pytest -q -m cuda -rs` → 10 passed。cached 与 full 生成逐 token 一致由 `tests/test_models.py` 的 `torch.equal` 断言覆盖；`repeats == 1` 与块数自适应由 `tests/test_experiment.py` 覆盖（含「小语料 + T=4096 必须报错」的反例）；v4 口径（explicit 目录的 linear 不进入 linear 序列、`--three-way-explicit-max` 裁剪）与 softmax 后端图例标签（`_softmax_label`）由新增测试覆盖。
 - 遥测：`outputs/formal_v4_paired/gpu_telemetry.csv` 覆盖 23:37:37–23:43:34（最后一组已于 23:36:34 结束）：大部分为 210 MHz/7–8 W 空闲，但夹有 29 个 2370 MHz、28 个 mem 8001、最高约 20.9 W 的短时突发（来自其他进程），**实验期间无采样**。锁定值在跑前用 `nvidia-smi --query-gpu` 验证；不能逐秒证明运行中保持 2550 MHz，其有效性由 v4 的绝对吞吐（T=256–2048 比 v3 高约 19–20%）和轮间重复性间接支持。
 
 ## 4. 结果
@@ -93,6 +93,13 @@
 - 对 **softmax-explicit**（论文口径的 $O(T^2)$ 物化注意力）：**T=512 就已反超（1.42）**，T=1024 为 2.16，T=2048 为 3.50（同会话配对）。T=4096 的 explicit 不采用（见 4.5），三方图在 2048 之后按 $O(T^2)$ 外推，仅作趋势示意。
 
 **与 v3 的绝对值和口径**：v4 的绝对吞吐整体高于 v3——SDPA 在 T=256–2048 高 19–20%，T=4096 高 16%，8192 高 5.6%，16384 高 5.9%（T=128 因 v3 该点偏低而高 31%）。这来自 SM 锁 2550 MHz，**绝对值不可与 v3 混比**，只能在同一 v4 会话内做比值。v3 的 0.925（T=4096）、「交叉 4096–8192」「8192 首次反超」全部收回。
+
+**两组独立对比图**（均取 r1 代表轮；linear/explicit 的 loss 轨迹三轮逐位相同、SDPA 相对差 ≤0.11%，r1 曲线可代表整体）：
+
+- **SDPA 组**：`docs/results/comparison_curves.png`（loss / 吞吐 / 显存三面板）与 `docs/results/loss_curves_T{128,256,512,1024,2048,4096,8192,16384}.png`（8 张逐 epoch 曲线），图例与标题为 `softmax SDPA vs linear`。
+- **explicit 组**：`docs/results/comparison_curves_explicit.png`（吞吐面板只到 T=2048）与 `docs/results/loss_curves_T{128,256,512,1024,2048,4096}_explicit.png`（6 张），图例与标题为 `softmax explicit vs linear`。
+
+两组分开画而非合并：SDPA 与 explicit 是不同后端、且来自不同会话（`r*_sdpa` vs `r*_explicit`），explicit 显式物化 $T\times T$ 矩阵的吞吐比 SDPA 低一个量级；explicit T=4096 的吞吐在锁频下异常、按 4.5 不采用，因此 **explicit 吞吐图止于 2048**。但 T=4096 的 **loss 轨迹有效**，保留在 explicit loss 图中（`loss_curves_T4096_explicit.png`），并非漏画。
 
 ### 4.2 质量（最佳验证 loss，三轮）
 

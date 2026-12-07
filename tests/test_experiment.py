@@ -17,6 +17,7 @@ from src.experiment import (
     REQUIRED_METRIC_FIELDS,
     SUMMARY_COLUMNS,
     THREE_WAY_FIGURE,
+    _softmax_label,
     adaptive_batch_size,
     discover_results,
     find_throughput_crossover,
@@ -398,6 +399,24 @@ def test_null_points_are_skipped_instead_of_crashing(tmp_path):
     assert path.is_file() and path.stat().st_size > 0
     with pytest.raises(FileNotFoundError):
         load_results(tmp_path, lengths=[8])
+
+
+def test_softmax_label_distinguishes_backends():
+    def row(attention="softmax", backend="sdpa", length=8):
+        payload = {"attention": attention, "max_length": length}
+        if backend is not None:
+            payload["softmax_backend"] = backend
+        return payload
+
+    # 同一组运行的后端一致时给出具体标签；linear 行不参与判断。
+    assert _softmax_label([row(), row(length=16)]) == "softmax SDPA"
+    assert _softmax_label([row(backend="explicit"), row(backend="explicit", length=16)]) == "softmax explicit"
+    assert _softmax_label([row(attention="linear", backend=None), row()]) == "softmax SDPA"
+    # 混合后端、字段缺失、只有 linear 行时退回通用标签，避免误导。
+    assert _softmax_label([row(), row(backend="explicit")]) == "softmax"
+    assert _softmax_label([row(backend=None)]) == "softmax"
+    assert _softmax_label([row(attention="linear", backend=None)]) == "softmax"
+    assert _softmax_label([]) == "softmax"
 
 
 def test_length_validation():

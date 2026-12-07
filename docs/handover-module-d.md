@@ -4,7 +4,7 @@
 
 ## 已完成的部分（dxz）
 
-- 模块 A：`src/attention.py` 线性注意力核与递推接口，数值单测对照稠密参考实现；交付时 CPU 80 项 + CUDA 6 项，v4 复验 150 passed / 10 CUDA（2026-12-07 验收记录见 `docs/linear-attention.md`）。
+- 模块 A：`src/attention.py` 线性注意力核与递推接口，数值单测对照稠密参考实现；交付时 CPU 80 项 + CUDA 6 项，v4 复验 150 passed / 10 CUDA（新增 explicit 图标签测试后 151 passed / 10 CUDA；2026-12-07 验收记录见 `docs/linear-attention.md`）。
 - 模块 B：`src/data.py` 数据管道（Tiny Shakespeare、句子级 80/20 划分、`pack_blocks` 的 `repeats == 1` 断言、长序列只减块数）、`src/models.py`（TinyGPT、softmax SDPA/explicit、linear 接入、stateful 缓存生成）。
 - 模块 C：`experiment.py` 实验矩阵与汇总、`src/experiment.py` 汇总/绘图、`benchmark.py` 核与推理基准。v4 正式实验共 84 组（3 轮 × 28 组），GPU 锁 SM 2550 MHz / mem 8001 MHz。
 - 文档：`README.md` 与 `report-template.md` 的结果章节已按 v4 重写，含版本沿革；`docs/results/summary_v4.csv`（84 行）与 `summary_v4_ratios.csv`（同会话比值）已核对；`docs/results/` 的曲线与三方吞吐图已重生成。
@@ -13,7 +13,7 @@
 
 - 逐组汇总：`docs/results/summary_v4.csv`（84 行，含轮次、`steady_tps`、`peak_mib`、`best_val_loss`、`git_commit`、时间戳）。
 - 比值：`docs/results/summary_v4_ratios.csv`（同一会话、同一 T 的相邻运行相除；T=4096 的 explicit 列留空并注明无效）。
-- 图：`docs/results/comparison_curves.png`、`loss_curves_T{128,256,512,1024,2048,4096,8192,16384}.png`（来自 `r1_sdpa`）；`docs/results/three_way_throughput.png`（六个 v4 目录，`--three-way-explicit-max 2048`）；`inference_cache.png` / `inference_decode.png`（来自 `benchmark_v3.csv`，v3 归档）。
+- 图：SDPA 组 `docs/results/comparison_curves.png` 与 `loss_curves_T{128,256,512,1024,2048,4096,8192,16384}.png`（8 张，来自 `r1_sdpa`，标签 `softmax SDPA`）；explicit 组 `docs/results/comparison_curves_explicit.png`（吞吐止于 2048）与 `loss_curves_T{128,256,512,1024,2048,4096}_explicit.png`（6 张，来自 `r1_explicit`，标签 `softmax explicit`，含有效的 T=4096 loss）；`docs/results/three_way_throughput.png`（六个 v4 目录，`--three-way-explicit-max 2048`）；`inference_cache.png` / `inference_decode.png`（来自 `benchmark_v3.csv`，v3 归档）。
 - 原始运行：实验机 `outputs/formal_v4_paired/r{1,2,3}_{sdpa,explicit}`（`metrics.json`、`history.json`、checkpoint），已 gitignore；仓库内没有原始输出。
 - 核与推理基准：`outputs/benchmark_v3.csv`（v3 归档，v4 未重跑）。
 
@@ -34,7 +34,7 @@
 
 - 实验已冻结在 v4，禁止重跑训练矩阵；报告与提交只使用上面的数据文件。
 - 若确有重跑需求，必须先确认 GPU 无其他任务，并按 `README.md`「GPU 锁频/解锁（v4 正式实验的前提）」用**管理员 PowerShell** 执行 `nvidia-smi -lgc "2550,2550"`、`nvidia-smi -lmc "8001,8001"`，跑后用 `-rgc` / `-rmc` 解锁；命令与轮次见 README 的 v4 三段循环。重跑会改变绝对数值，旧数据即作废，需重新核对 `summary_v4.csv`。
-- 不修改 `src/attention.py`、`src/data.py`、`src/models.py`、`src/experiment.py`、`experiment.py`、`tests/`（v4 已验收）；如需改代码，先与 dxz 确认并重跑受影响测试。
+- 不修改 `src/attention.py`、`src/data.py`、`src/models.py`（v4 已验收）；`src/experiment.py` 与 `tests/` 只做绘图标签/测试增补（不涉及数值逻辑），如需再改先与 dxz 确认并重跑受影响测试。
 
 ## 交给 lhl 的 TODO
 
@@ -43,7 +43,7 @@
 - [ ] 检查图表标题/图注与正文口径一致：三方图 explicit 到 2048 为止、虚线为预测、交叉点 4096；推理两张图注明来自 `benchmark_v3.csv`（v3 归档）。
 - [ ] 如实保留局限：遥测缺失（运行期间无 GPU 采样）、explicit 4096 异常、单 seed、语料前缀与块数变化。
 - [ ] 课程提交：确认提交物清单（报告、代码仓库、结果文件）与命名；如需打包 `docs/results/`，注意 `summary_v4.csv` 是 gitignore 之外的跟踪文件、`benchmark_v3.csv` 在 `outputs/` 下。
-- [ ] 提交前运行 `uv run --frozen --extra cu130 pytest -q` 确认 150 passed（文档改动不应影响，但作为最终闸门）。
+- [ ] 提交前运行 `uv run --frozen --extra cu130 pytest -q` 确认 151 passed（文档改动不应影响，但作为最终闸门）。
 
 ## 联系与边界
 
