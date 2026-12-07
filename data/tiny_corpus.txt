@@ -1,0 +1,40 @@
+Deep learning models learn patterns from data.
+Attention lets each token gather information from other tokens.
+The transformer processes many tokens in parallel.
+BERT reads context from both the left and the right.
+GPT predicts the next token from previous tokens.
+Masked language modeling hides some words during training.
+Causal language modeling never looks at future tokens.
+Position embeddings tell the model where each token occurs.
+Residual connections help information flow through deep networks.
+Layer normalization helps stabilize transformer training.
+Multiple attention heads can learn different relationships.
+The query asks what information a token needs.
+The key describes what information a token contains.
+The value carries information to the attention output.
+A padding mask prevents attention to empty positions.
+A causal mask blocks every position from seeing the future.
+Language models estimate probabilities over token sequences.
+An encoder builds contextual representations for every token.
+A decoder generates text one token at a time.
+Pretraining learns general patterns before task specific fine tuning.
+Classification often uses the representation of a special token.
+Text generation begins with a prompt and extends it.
+Temperature controls randomness during token sampling.
+Top k sampling keeps only the most likely candidate tokens.
+Small models are useful for understanding large model principles.
+Unit tests can reveal subtle errors in attention masks.
+Reproducible experiments require fixed random seeds.
+Training curves help diagnose optimization problems.
+Overfitting happens when a model memorizes a tiny corpus.
+Evaluation should consider both loss and generated examples.
+The same attention operation supports BERT and GPT.
+The direction of the attention mask changes the learning task.
+Bidirectional context is useful for language understanding.
+Autoregressive context is useful for open ended generation.
+Tokenization maps text into discrete vocabulary identifiers.
+Unknown words use a shared fallback token.
+Special tokens mark padding boundaries and objectives.
+Cross entropy rewards high probability on the target token.
+Gradient descent updates model parameters from the loss.
+A careful experiment changes one variable at a time.
