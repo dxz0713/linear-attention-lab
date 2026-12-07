@@ -137,6 +137,68 @@ def test_plot_three_way_throughput_from_synthetic_runs(tmp_path):
     assert cli_figure.is_file() and cli_figure.stat().st_size > 0
 
 
+def test_plot_three_way_throughput_aggregates_repeats_with_error_bars(tmp_path):
+    # 两个目录给了同一 (linear, 1024) 的两次独立运行：点取均值、误差棒取 min–max。
+    first = tmp_path / "repeat_a"
+    second = tmp_path / "repeat_b"
+    write_throughput_run(first, "linear", 1024, 100.0)
+    write_throughput_run(first, "softmax", 1024, 200.0, backend="sdpa")
+    write_throughput_run(second, "linear", 1024, 140.0)
+    write_throughput_run(second, "softmax", 1024, 200.0, backend="sdpa")
+
+    summary = plot_three_way_throughput([first, second], tmp_path / "repeats.png")
+
+    assert summary["runs_per_point"]["linear"][1024] == 2
+    assert summary["runs_per_point"]["softmax_sdpa"][1024] == 2
+    assert summary["series"]["linear"] == [(1024, pytest.approx(120.0))]  # (100 + 140) / 2
+    # yerr = [mean - min, max - mean] = [20, 20]
+    assert summary["yerr"]["linear"][1024] == (pytest.approx(20.0), pytest.approx(20.0))
+    # 只有一次运行的那条序列不该出现误差棒。
+    assert 1024 not in summary["yerr"]["softmax_sdpa"] or summary["yerr"]["softmax_sdpa"][1024] == (
+        pytest.approx(0.0), pytest.approx(0.0))
+    assert (tmp_path / "repeats.png").is_file() and (tmp_path / "repeats.png").stat().st_size > 0
+
+
+def test_plot_three_way_throughput_without_repeats_has_no_error_bars(tmp_path):
+    single = tmp_path / "single"
+    write_throughput_run(single, "linear", 1024, 100.0)
+    write_throughput_run(single, "softmax", 1024, 200.0, backend="sdpa")
+
+    summary = plot_three_way_throughput([single], tmp_path / "single.png")
+
+    assert summary["runs_per_point"]["linear"] == {1024: 1}
+    assert summary["yerr"]["linear"] == {}  # 单次运行不画误差棒
+    assert summary["yerr"]["softmax_sdpa"] == {}
+    assert summary["crossover"] is None  # 100 < 200，未交叉
+
+
+def test_three_way_aggregates_repeats_across_dirs_not_just_cold_run(tmp_path):
+    # 复刻真实布局：linear 的 T=4096 在 sdpa 目录（冷态，快）与 explicit 目录（热态，慢）
+    # 各出现一次，配置相同、仅吞吐因 GPU 热状态不同。若只取冷态那一次（快值）会把比值算成
+    # >1、交叉点错判到 4096；正确做法是取两次均值，交叉点落在长 T。
+    sdpa_dir = tmp_path / "sdpa"
+    explicit_dir = tmp_path / "explicit"
+    # T=4096：linear 两次运行（sdpa 目录冷态 300、explicit 目录热态 180，均值 240），
+    #          sdpa 240（只有 sdpa 目录一组）。
+    write_throughput_run(sdpa_dir, "linear", 4096, 300.0)
+    write_throughput_run(sdpa_dir, "softmax", 4096, 240.0, backend="sdpa")
+    write_throughput_run(explicit_dir, "linear", 4096, 180.0)
+    write_throughput_run(explicit_dir, "softmax", 4096, 60.0, backend="explicit")
+    # T=8192：linear 310、sdpa 230，只有 sdpa 目录（explicit 目录不测长序列）。
+    write_throughput_run(sdpa_dir, "linear", 8192, 310.0)
+    write_throughput_run(sdpa_dir, "softmax", 8192, 230.0, backend="sdpa")
+
+    summary = plot_three_way_throughput([sdpa_dir, explicit_dir], tmp_path / "real.png")
+
+    # T=4096 的 linear 两次运行一起平均：(300 + 180) / 2 = 240 == sdpa 240 → 比值 1.0，不反超。
+    assert summary["runs_per_point"]["linear"][4096] == 2
+    assert summary["series"]["linear"] == [(4096, pytest.approx(240.0)), (8192, 310.0)]
+    # 误差棒 = [mean - min, max - mean] = [60, 60]
+    assert summary["yerr"]["linear"][4096] == (pytest.approx(60.0), pytest.approx(60.0))
+    # 交叉点应落在 8192（4096 均值 240 == sdpa 240，不 >），而非被冷态值误导到 4096。
+    assert summary["crossover"] == 8192
+
+
 def run_matrix(output_dir: Path, *extra: str, lengths=LENGTHS) -> list[dict]:
     return experiment.main([
         "--output-dir", str(output_dir), "--lengths", *[str(length) for length in lengths],

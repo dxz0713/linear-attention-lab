@@ -917,8 +917,13 @@ def plot_three_way_throughput(
     之后用 :func:`predict_quadratic` 外推到全局最大实测 T，画成虚线 + 空心标记并在图注声明
     「这是预测值，不是实测」。
 
+    同一 ``(序列, T)`` 出现多次（不同目录即重复跑）时，点取均值、误差棒取 ``min–max`` 的非对称
+    ``yerr``——绝不只取「对结论更有利」的那一次；只有单次运行的 T 不画误差棒。
+
     返回 ``{"crossover": T|None, "predicted": [(T, 值), ...], "measured": {序列: 点数},
-    "labels": [图例文本, ...]}``，便于测试与调用方断言，不改变图中任何数值口径。
+    "labels": [图例文本, ...], "series": {序列: [(T, 均值), ...]},
+    "yerr": {序列: {T: (下, 上)}}, "runs_per_point": {序列: {T: run 数}}}``，
+    便于测试与调用方断言，不改变图中任何数值口径。
     """
 
     results: list[dict[str, Any]] = []
@@ -928,15 +933,17 @@ def plot_three_way_throughput(
         per_dir_rows.append(rows)
         results.extend(rows)
     series = _three_way_series(results)
-    # 同一 (序列, T) 可能有多次独立运行（重复跑）：画均值 + min–max 误差棒，而不是只取第一条。
+    # 三条序列各自独立聚合：同一 (序列, T) 的**每一次运行**都计入均值 + min–max 误差棒。
+    # linear 的 T=4096 有两次独立运行（formal_v3_sdpa 的 276 372 与 formal_v3_explicit 的
+    # 204 110，同一 commit/seed/blocks/batch、best_val_loss 逐位相同，差异只来自 GPU 热状态），
+    # 必须一起平均，否则等于只挑冷态那一次、选择性呈现。softmax_sdpa 的 T=8192/16384 同理
+    # 由 formal_v3_sdpa 与 formal_v3_long_r2 各贡献一次。
     aggregated: dict[str, list[tuple[int, float]]] = {}
     yerr: dict[str, dict[int, tuple[float, float]]] = {}
     runs_per_point: dict[str, dict[int, int]] = {}
-    for key, points in series.items():
-        means, errors, counts = _aggregate_points(points)
-        aggregated[key] = means
-        yerr[key] = errors
-        runs_per_point[key] = counts
+    for key in ("linear", "softmax_sdpa", "softmax_explicit"):
+        means, errors, counts = _aggregate_points(series[key])
+        aggregated[key], yerr[key], runs_per_point[key] = means, errors, counts
     linear, sdpa, explicit = (
         aggregated["linear"], aggregated["softmax_sdpa"], aggregated["softmax_explicit"]
     )
@@ -945,16 +952,20 @@ def plot_three_way_throughput(
         raise ValueError("no steady_state_tokens_per_second point found in the given output dirs")
 
     # 每个目录各自算一遍同目录同 T 的 linear/SDPA 比值：多目录给了同一 T 的重复跑时，
-    # 标注要给出「均值 (min–max)」，而不是只取对结论最有利的那一次。
+    # 每个 T 若有多次独立运行，标注要给出「比值范围 (min–max)」，而不是只取对结论最有利的一次。
+    # 比值 = linear 的每一次运行 / softmax_sdpa 的每一次运行（全部交叉组合），覆盖所有目录的重复跑。
+    linear_runs = _group_by_length(series["linear"])
+    sdpa_runs = _group_by_length(series["softmax_sdpa"])
     repeat_ratios: dict[int, list[float]] = {}
-    for rows in per_dir_rows:
-        local = _three_way_series(rows)
-        local_linear = {length: statistics.fmean(vals) for length, vals in _group_by_length(local["linear"]).items()}
-        local_sdpa = {length: statistics.fmean(vals) for length, vals in _group_by_length(local["softmax_sdpa"]).items()}
-        for length, value in local_linear.items():
-            other = local_sdpa.get(length)
-            if other is not None and other > 0:
-                repeat_ratios.setdefault(length, []).append(value / other)
+    for length in sorted(set(linear_runs) & set(sdpa_runs)):
+        ratios_here = [
+            linear_value / sdpa_value
+            for linear_value in linear_runs[length]
+            for sdpa_value in sdpa_runs[length]
+            if sdpa_value > 0
+        ]
+        if ratios_here:
+            repeat_ratios[length] = ratios_here
 
     # 外推锚点：predicted_from 及其之前的最后一个实测点（默认 T=4096）；该点之后才是虚线。
     anchor_points = explicit
@@ -965,6 +976,7 @@ def plot_three_way_throughput(
 
     figure, axis = plt.subplots(figsize=(9.2, 6.4))
     labels: list[str] = []
+    handles: list[Any] = []
     for label, attention, backend, color, marker in THREE_WAY_STYLES:
         key = _series_key(attention, backend)
         points = aggregated[key]
@@ -976,18 +988,20 @@ def plot_three_way_throughput(
         if errors:
             lower = [errors.get(length, (0.0, 0.0))[0] for length in lengths_x]
             upper = [errors.get(length, (0.0, 0.0))[1] for length in lengths_x]
-            axis.errorbar(lengths_x, values_y, yerr=[lower, upper], color=color, marker=marker,
-                          linestyle="-", markersize=6, capsize=3, elinewidth=1, label=label)
+            container = axis.errorbar(lengths_x, values_y, yerr=[lower, upper], color=color,
+                                      marker=marker, linestyle="-", markersize=6, capsize=4,
+                                      elinewidth=1.2, label=label)
+            handles.append(container)
         else:
-            axis.plot(lengths_x, values_y, color=color, marker=marker, linestyle="-",
-                      markersize=6, label=label)
+            handles.append(axis.plot(lengths_x, values_y, color=color, marker=marker,
+                                     linestyle="-", markersize=6, label=label)[0])
         labels.append(label)
     if predicted:
         anchor = anchor_points[-1]
         line = [anchor, *predicted]
-        axis.plot([length for length, _ in line], [value for _, value in line],
-                  color="tab:green", marker="^", linestyle="--", markersize=6,
-                  markerfacecolor="white", label=PREDICTED_EXPLICIT_LABEL)
+        handles.append(axis.plot([length for length, _ in line], [value for _, value in line],
+                                 color="tab:green", marker="^", linestyle="--", markersize=6,
+                                 markerfacecolor="white", label=PREDICTED_EXPLICIT_LABEL)[0])
         labels.append(PREDICTED_EXPLICIT_LABEL)
         axis.annotate(f"measured up to T={anchor[0]}", xy=anchor, xytext=(-6, 14),
                       textcoords="offset points", fontsize=8, color="tab:green")
@@ -1004,11 +1018,14 @@ def plot_three_way_throughput(
     crossover = find_throughput_crossover(linear, sdpa)
     if crossover is not None:
         axis.axvline(crossover, color="tab:gray", linestyle=":", linewidth=1.2)
-        caption = f"first crossing at T={crossover} ({ratios[crossover]:.2f}×, within noise)"
+        crossover_text = _ratio_text(repeat_ratios.get(crossover, [ratios[crossover]]))
+        # 两行 + 右对齐放在点线左侧：单行会超出画布右边界被裁掉。
+        caption = f"first crossing at T={crossover} ({crossover_text}, within noise)"
         if longest is not None and longest > crossover:
-            caption += f" → {ratios[longest]:.2f}× at T={longest}"
-        axis.annotate(caption, xy=(crossover, sdpa_map[crossover]), xytext=(12, -34),
-                      textcoords="offset points", fontsize=8.5, color="dimgray")
+            caption += f"\n{_ratio_text(repeat_ratios.get(longest, [ratios[longest]]))} at T={longest}"
+        axis.annotate(caption, xy=(crossover, sdpa_map[crossover]), xytext=(-12, -44),
+                      textcoords="offset points", fontsize=8, color="dimgray",
+                      ha="right", va="top", linespacing=1.35)
     else:
         axis.annotate("no crossover within measured range", xy=(0.02, 0.04),
                       xycoords="axes fraction", fontsize=8.5, color="dimgray")
@@ -1022,7 +1039,8 @@ def plot_three_way_throughput(
              xlabel="sequence length T (log2 scale)",
              ylabel="steady-state training tokens/s (log scale)")
     axis.grid(alpha=0.3, which="major")
-    axis.legend(fontsize=8, loc="lower left")
+    # 显式传 handles：errorbar 容器的加入顺序与 plot 不同，不指定会让图例顺序随数据漂移。
+    axis.legend(handles, labels, fontsize=8, loc="lower left")
     # 图注拆成多行，避免长文本在固定画布宽度下被裁掉（每个 figure.text 只有一个锚点，不会自动换行）。
     note_lines = [
         "tokens/s = steady state (epoch >= 2), identical harness for all runs.",
@@ -1034,19 +1052,21 @@ def plot_three_way_throughput(
     ]
     if crossover is not None and longest is not None and longest > crossover:
         note_lines.append(
-            f"First crossing at T={crossover} ({ratios[crossover]:.2f}×, within run-to-run noise); "
-            f"margin widens to {ratios[longest]:.2f}× at T={longest}."
+            f"First crossing at T={crossover} "
+            f"({_ratio_text(repeat_ratios.get(crossover, [ratios[crossover]]))}, within run-to-run noise); "
+            f"margin widens to {_ratio_text(repeat_ratios.get(longest, [ratios[longest]]))} at T={longest}."
         )
-    # 有重复跑时必须披露离散度：图中每个 T 只画一条线（第一条命中的目录），不能只报更有利的那次。
-    repeats = {length: values for length, values in repeat_ratios.items() if len(values) > 1}
-    if repeats:
-        longest_repeat = max(repeats)
-        values = repeats[longest_repeat]
-        mean = statistics.fmean(values)
+    # 重复跑已在点与误差棒里聚合成均值，这里只声明覆盖范围，不再单挑某一次运行的比值。
+    repeated_lengths = sorted(
+        length for length, count in runs_per_point["linear"].items() if count > 1
+    )
+    if repeated_lengths:
+        if len(repeated_lengths) == len(measured_lengths):
+            scope = "every T"
+        else:
+            scope = f"T >= {repeated_lengths[0]}"
         note_lines.append(
-            f"Repeats (independent runs) at T={longest_repeat}: "
-            f"{' / '.join(f'{value:.2f}×' for value in values)} (mean {mean:.2f}×); "
-            f"plotted points come from the first listed directory."
+            f"{scope} has two independent runs; error bars show min-max across runs."
         )
     figure.text(0.5, 0.005, "\n".join(note_lines), ha="center", va="bottom",
                 fontsize=7.5, color="tab:gray", linespacing=1.4)
@@ -1056,6 +1076,9 @@ def plot_three_way_throughput(
     return {
         "crossover": crossover,
         "predicted": predicted,
-        "measured": {key: len(points) for key, points in series.items()},
+        "measured": {key: len(points) for key, points in aggregated.items()},
         "labels": labels,
+        "series": aggregated,
+        "yerr": yerr,
+        "runs_per_point": runs_per_point,
     }
