@@ -95,7 +95,7 @@ def linear_attention_step(
 
 递推公式：
 
-$$S_i = S_{i-1} + \phi(k_i) v_i^\top,\quad z_i = z_{i-1} + \phi(k_i),\quad y_i = \frac{\phi(q_i)^\top S_i}{\phi(q_i)^\top z_i + \varepsilon}$$
+$$S_i = S_{i-1} + \phi(k_i) v_i^\top,\quad z_i = z_{i-1} + \phi(k_i),\quad y_i = \frac{\phi(q_i)^\top S_i}{\max(\phi(q_i)^\top z_i, \varepsilon)}$$
 
 ## 任务三：多 seed 重复实验
 

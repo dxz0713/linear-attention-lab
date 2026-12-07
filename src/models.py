@@ -16,12 +16,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
+from dataclasses import dataclass
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .attention import LinearAttention
+from .attention import DEFAULT_CHUNK_SIZE, LinearAttention, LinearAttentionState, linear_attention_step
 from .data import gpt_inputs_and_labels
 
 __all__ = [
@@ -37,6 +39,16 @@ __all__ = [
 ]
 
 ATTENTION_NAMES = ("softmax", "linear")
+SOFTMAX_BACKENDS = ("sdpa", "explicit")
+
+
+@dataclass
+class _KVCache:
+    key: Tensor
+    value: Tensor
+
+
+_LayerCache = LinearAttentionState | _KVCache
 
 
 def init_transformer_weights(module: nn.Module) -> None:
@@ -65,14 +77,14 @@ class TokenPositionEmbedding(nn.Module):
         self.token = nn.Embedding(vocab_size, d_model, padding_idx=pad_id)
         self.position = nn.Embedding(max_length, d_model)
 
-    def forward(self, input_ids: Tensor) -> Tensor:
+    def forward(self, input_ids: Tensor, *, position_offset: int = 0) -> Tensor:
         if input_ids.ndim != 2:
             raise ValueError("input_ids must be (N, T)")
-        if input_ids.size(-1) > self.max_length:
+        if position_offset < 0 or position_offset + input_ids.size(-1) > self.max_length:
             raise ValueError("sequence length exceeds max_length")
 
-        positions = torch.arange(input_ids.size(-1), device=input_ids.device)
-        return self.token(input_ids) + self.position(positions)
+        positions = self.position.weight[position_offset:position_offset + input_ids.size(-1)]
+        return self.token(input_ids) + positions
 
 
 def scaled_dot_product_attention(
@@ -154,11 +166,14 @@ def _and(current: Tensor | None, other: Tensor) -> Tensor:
 class SoftmaxAttention(nn.Module):
     """无参数的 softmax 注意力核，接口与 ``src.attention.LinearAttention`` 一致。"""
 
-    def __init__(self, causal: bool = False):
+    def __init__(self, causal: bool = False, *, backend: str = "explicit"):
         super().__init__()
         if not isinstance(causal, bool):
             raise TypeError("causal must be boolean")
         self.causal = causal
+        if backend not in SOFTMAX_BACKENDS:
+            raise ValueError(f"softmax backend must be one of {SOFTMAX_BACKENDS}")
+        self.backend = backend
 
     def forward(
         self,
@@ -169,10 +184,34 @@ class SoftmaxAttention(nn.Module):
         key_mask: Tensor | None = None,
         query_mask: Tensor | None = None,
     ) -> Tensor:
-        output, _ = scaled_dot_product_attention(
-            q, k, v, causal=self.causal, key_mask=key_mask, query_mask=query_mask
-        )
-        return output
+        if self.backend == "explicit":
+            output, _ = scaled_dot_product_attention(
+                q, k, v, causal=self.causal, key_mask=key_mask, query_mask=query_mask
+            )
+            return output
+
+        if self.causal and q.size(2) != k.size(2):
+            raise ValueError("causal attention requires aligned query/key sequence lengths")
+        if key_mask is not None:
+            _validate_mask(key_mask, "key_mask", k.size(0), k.size(2), k.device)
+        if query_mask is not None:
+            _validate_mask(query_mask, "query_mask", q.size(0), q.size(2), q.device)
+        return self._sdpa(q, k, v, key_mask, query_mask, causal=self.causal)
+
+    @staticmethod
+    def _sdpa(
+        q: Tensor, k: Tensor, v: Tensor,
+        key_mask: Tensor | None, query_mask: Tensor | None, *, causal: bool,
+    ) -> Tensor:
+        visible = None
+        if key_mask is not None:
+            visible = key_mask[:, None, None, :]
+            if causal:
+                visible = visible & torch.ones(q.size(2), k.size(2), device=q.device, dtype=torch.bool).tril()
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=visible, is_causal=causal and visible is None)
+        if query_mask is not None:
+            out = out.masked_fill(~query_mask[:, None, :, None], 0)
+        return out
 
     def extra_repr(self) -> str:
         return f"causal={self.causal}"
@@ -187,7 +226,10 @@ class MultiHeadSelfAttention(nn.Module):
     同时作为 ``key_mask`` 与 ``query_mask`` 传给核，因此 padding 的 query 输出严格为零。
     """
 
-    def __init__(self, d_model: int, num_heads: int, attention: str = "softmax"):
+    def __init__(
+        self, d_model: int, num_heads: int, attention: str = "softmax", *,
+        chunk_size: int = DEFAULT_CHUNK_SIZE, linear_kernel: str = "chunked", softmax_backend: str = "sdpa",
+    ):
         super().__init__()
         if d_model <= 0 or num_heads <= 0 or d_model % num_heads != 0:
             raise ValueError("d_model and num_heads must be positive and divisible")
@@ -203,7 +245,8 @@ class MultiHeadSelfAttention(nn.Module):
         # 无 bias：被完全掩码（padding）的 query 输出严格为零。
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         self.kernel: nn.Module = (
-            LinearAttention(causal=True) if attention == "linear" else SoftmaxAttention(causal=True)
+            LinearAttention(causal=True, chunk_size=chunk_size, implementation=linear_kernel)
+            if attention == "linear" else SoftmaxAttention(causal=True, backend=softmax_backend)
         )
 
     def forward(self, x: Tensor, attention_mask: Tensor | None = None) -> Tensor:
@@ -216,11 +259,47 @@ class MultiHeadSelfAttention(nn.Module):
             if attention_mask.dtype != torch.bool:
                 raise TypeError("attention_mask must be boolean")
 
-        qkv = self.qkv(x).reshape(batch, seq_len, 3, self.num_heads, self.head_dim)
-        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)  # each: (N, H, T, head_dim)
+        q, k, v = self._project(x)
         context = self.kernel(q, k, v, key_mask=attention_mask, query_mask=attention_mask)
-        merged = context.transpose(1, 2).reshape(batch, seq_len, self.d_model)
+        return self._merge(context)
+
+    def _project(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        batch, length, _ = x.shape
+        qkv = self.qkv(x).reshape(batch, length, 3, self.num_heads, self.head_dim)
+        return qkv.permute(2, 0, 3, 1, 4).unbind(0)
+
+    def _merge(self, context: Tensor) -> Tensor:
+        merged = context.transpose(1, 2).reshape(context.size(0), context.size(2), self.d_model)
         return self.out_proj(merged)
+
+    def _forward_cached(
+        self, x: Tensor, valid: Tensor, key_mask: Tensor | None,
+        cache: _LayerCache | None, position: int, capacity: int,
+    ) -> tuple[Tensor, _LayerCache]:
+        q, k, v = self._project(x)
+        if isinstance(self.kernel, LinearAttention):
+            if position == 0:
+                context, cache = self.kernel.prefill(q, k, v, mask=key_mask)
+            else:
+                assert isinstance(cache, LinearAttentionState)
+                context, cache = linear_attention_step(q, k, v, cache, eps=self.kernel.eps,
+                                                       key_mask=valid, query_mask=valid)
+        else:
+            assert isinstance(self.kernel, SoftmaxAttention)
+            end = position + k.size(2)
+            if cache is None:
+                shape = (k.size(0), k.size(1), capacity, k.size(3))
+                cache = _KVCache(k.new_empty(shape), v.new_empty(shape))
+            assert isinstance(cache, _KVCache)
+            cache.key[:, :, position:end].copy_(k)
+            cache.value[:, :, position:end].copy_(v)
+            if position == 0:
+                context = self.kernel(q, k, v, key_mask=key_mask, query_mask=key_mask)
+            else:
+                # 单 token 已位于有效缓存的末尾。这里只需屏蔽 padding。
+                context = self.kernel._sdpa(q, cache.key[:, :, :end], cache.value[:, :, :end],
+                                            key_mask, valid, causal=False)
+        return self._merge(context), cache
 
     def extra_repr(self) -> str:
         return f"d_model={self.d_model}, num_heads={self.num_heads}, attention={self.attention!r}"
@@ -240,13 +319,20 @@ class TransformerBlock(nn.Module):
         d_ff: int,
         attention: str = "softmax",
         dropout: float = 0.1,
+        *,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        linear_kernel: str = "chunked",
+        softmax_backend: str = "sdpa",
     ):
         super().__init__()
         if d_model <= 0 or d_ff <= 0:
             raise ValueError("d_model and d_ff must be positive")
 
         self.norm1 = nn.LayerNorm(d_model)
-        self.attention = MultiHeadSelfAttention(d_model, num_heads, attention=attention)
+        self.attention = MultiHeadSelfAttention(
+            d_model, num_heads, attention=attention, chunk_size=chunk_size,
+            linear_kernel=linear_kernel, softmax_backend=softmax_backend,
+        )
         self.dropout1 = nn.Dropout(dropout)
         self.norm2 = nn.LayerNorm(d_model)
         self.feed_forward = nn.Sequential(
@@ -258,7 +344,10 @@ class TransformerBlock(nn.Module):
         self.dropout2 = nn.Dropout(dropout)
 
     def forward(self, x: Tensor, attention_mask: Tensor | None = None) -> Tensor:
-        x = x + self.dropout1(self.attention(self.norm1(x), attention_mask))
+        return self._residual(x, self.attention(self.norm1(x), attention_mask), attention_mask)
+
+    def _residual(self, x: Tensor, context: Tensor, attention_mask: Tensor | None) -> Tensor:
+        x = x + self.dropout1(context)
         if attention_mask is not None:
             x = x * attention_mask.unsqueeze(-1)  # 保持 padding 位置为零
 
@@ -266,6 +355,13 @@ class TransformerBlock(nn.Module):
         if attention_mask is not None:
             x = x * attention_mask.unsqueeze(-1)
         return x
+
+    def _forward_cached(
+        self, x: Tensor, valid: Tensor, key_mask: Tensor | None,
+        cache: _LayerCache | None, position: int, capacity: int,
+    ) -> tuple[Tensor, _LayerCache]:
+        context, cache = self.attention._forward_cached(self.norm1(x), valid, key_mask, cache, position, capacity)
+        return self._residual(x, context, valid), cache
 
 
 class TinyGPT(nn.Module):
@@ -286,6 +382,10 @@ class TinyGPT(nn.Module):
         d_ff: int = 128,
         max_length: int = 128,
         dropout: float = 0.1,
+        *,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        linear_kernel: str = "chunked",
+        softmax_backend: str = "sdpa",
     ):
         super().__init__()
         if attention not in ATTENTION_NAMES:
@@ -302,9 +402,13 @@ class TinyGPT(nn.Module):
         self.d_ff = d_ff
         self.max_length = max_length
         self.dropout_rate = dropout
+        self.chunk_size = chunk_size
+        self.linear_kernel = linear_kernel
+        self.softmax_backend = softmax_backend
         self.embedding = TokenPositionEmbedding(vocab_size, d_model, max_length, pad_id)
         self.blocks = nn.ModuleList(
-            TransformerBlock(d_model, num_heads, d_ff, attention=attention, dropout=dropout)
+            TransformerBlock(d_model, num_heads, d_ff, attention=attention, dropout=dropout,
+                             chunk_size=chunk_size, linear_kernel=linear_kernel, softmax_backend=softmax_backend)
             for _ in range(num_layers)
         )
         self.final_norm = nn.LayerNorm(d_model)
@@ -315,17 +419,33 @@ class TinyGPT(nn.Module):
         with torch.no_grad():
             self.embedding.token.weight[pad_id].zero_()
 
-    def forward(self, input_ids: Tensor, attention_mask: Tensor | None = None) -> Tensor:
+    def forward(
+        self, input_ids: Tensor, attention_mask: Tensor | None = None, *, padding_free: bool = False,
+    ) -> Tensor:
         """返回 logits，形状 (N, T, vocab_size)。"""
 
         if input_ids.ndim != 2:
             raise ValueError("input_ids must be (N, T)")
-        if attention_mask is None:
+        if attention_mask is None and not padding_free:
             attention_mask = input_ids.ne(self.pad_id)
+        return self.lm_head(self.final_norm(self._hidden(input_ids, attention_mask)))
+
+    def _hidden(self, input_ids: Tensor, attention_mask: Tensor | None) -> Tensor:
         x = self.embedding(input_ids)
         for block in self.blocks:
             x = block(x, attention_mask)
-        return self.lm_head(self.final_norm(x))
+        return x
+
+    def _cached_logits(
+        self, ids: Tensor, key_mask: Tensor, caches: list[_LayerCache | None],
+        position: int, capacity: int, *, unpadded_prompt: bool = False,
+    ) -> Tensor:
+        valid = key_mask[:, position:]
+        kernel_mask = None if unpadded_prompt else key_mask
+        x = self.embedding(ids, position_offset=position)
+        for index, block in enumerate(self.blocks):
+            x, caches[index] = block._forward_cached(x, valid, kernel_mask, caches[index], position, capacity)
+        return self.lm_head(self.final_norm(x[:, -1]))
 
     def loss(self, input_ids: Tensor, attention_mask: Tensor | None = None) -> Tensor:
         """下一个 token 预测的交叉熵，对有效 token 求均值（``ignore_index=-100``）。
@@ -361,42 +481,81 @@ class TinyGPT(nn.Module):
         max_new_tokens: int,
         do_sample: bool = False,
         eos_id: int | None = None,
+        *,
+        use_cache: bool | None = None,
     ) -> Tensor:
         """自回归生成，返回 ``prompt_ids`` 与新 token 拼接后的 (N, T') 张量。
 
-        无缓存：每一步都对完整前缀（截断到最近 ``max_length`` 个 token）重新前向。
-        ``do_sample=False`` 为贪心解码，结果确定；``eos_id`` 不为 None 且某个样本已生成
-        ``<eos>`` 时该样本停止扩展。
+        默认使用缓存。覆盖了 forward 的子类默认通过其 forward 生成。
+        ``use_cache=False`` 时每步重新计算当前窗口，供数值对照。
         """
 
         if prompt_ids.ndim != 2 or prompt_ids.size(-1) == 0:
             raise ValueError("prompt_ids must be (N, T) with T > 0")
         if not isinstance(max_new_tokens, int) or max_new_tokens < 0:
             raise ValueError("max_new_tokens must be a non-negative integer")
+        if max_new_tokens == 0:
+            return prompt_ids.clone()
 
+        custom_forward = getattr(self.forward, "__func__", None) is not TinyGPT.forward
+        if use_cache is None:
+            use_cache = not custom_forward
         was_training = self.training
         self.eval()
         try:
-            sequence = prompt_ids.clone()
-            finished = torch.zeros(prompt_ids.size(0), dtype=torch.bool, device=prompt_ids.device)
-            for _ in range(max_new_tokens):
-                context = sequence[:, -self.max_length :]
-                logits = self.forward(context)[:, -1, :]
-                if do_sample:
-                    next_token = torch.multinomial(F.softmax(logits, dim=-1), num_samples=1)
-                else:
-                    next_token = logits.argmax(dim=-1, keepdim=True)
-                next_token = torch.where(
-                    finished[:, None], torch.full_like(next_token, self.pad_id), next_token
-                )
-                sequence = torch.cat((sequence, next_token), dim=-1)
-                if eos_id is not None:
-                    finished = finished | (next_token.squeeze(-1) == eos_id)
-                    if bool(finished.all()):
-                        break
+            for sequence in self._generate_steps(
+                prompt_ids, max_new_tokens, use_cache=use_cache, do_sample=do_sample,
+                eos_id=eos_id, custom_forward=custom_forward,
+            ):
+                pass
         finally:
             self.train(was_training)
         return sequence
+
+    def _generate_steps(
+        self, prompt_ids: Tensor, max_new_tokens: int, *, use_cache: bool,
+        do_sample: bool = False, eos_id: int | None = None, custom_forward: bool = False,
+    ) -> Iterator[Tensor]:
+        batch, prompt_length = prompt_ids.shape
+        total_length = prompt_length + max_new_tokens
+        sequence = prompt_ids.new_empty((batch, total_length))
+        sequence[:, :prompt_length].copy_(prompt_ids)
+        valid = torch.empty_like(sequence, dtype=torch.bool)
+        valid[:, :prompt_length] = prompt_ids.ne(self.pad_id)
+        caches: list[_LayerCache | None] = [None] * self.num_layers
+        capacity = min(self.max_length, total_length - 1)
+        finished = torch.zeros(batch, dtype=torch.bool, device=prompt_ids.device) if eos_id is not None else None
+
+        for end in range(prompt_length, total_length):
+            start = max(0, end - self.max_length)
+            mask = valid[:, start:end]
+            unpadded_prompt = end == prompt_length and not custom_forward and bool(mask.all())
+            if use_cache:
+                # 滑动窗口重置学习式位置编号，缓存也必须用当前窗口重建。
+                prefill = end == prompt_length or start > 0
+                position = 0 if prefill else end - 1
+                ids = sequence[:, start + position:end]
+                logits = self._cached_logits(ids, mask, caches, position, capacity,
+                                             unpadded_prompt=unpadded_prompt)
+            elif custom_forward:
+                logits = self.forward(sequence[:, start:end])[:, -1]
+            else:
+                last = self._hidden(sequence[:, start:end], None if unpadded_prompt else mask)[:, -1]
+                logits = self.lm_head(self.final_norm(last))
+
+            if do_sample:
+                token = torch.multinomial(F.softmax(logits, dim=-1), num_samples=1).squeeze(1)
+            else:
+                token = logits.argmax(dim=-1)
+            if finished is not None:
+                token = token.masked_fill(finished, self.pad_id)
+            sequence[:, end] = token
+            valid[:, end] = token.ne(self.pad_id)
+            yield sequence[:, :end + 1]
+            if finished is not None:
+                finished = finished | token.eq(eos_id)
+                if bool(finished.all()):
+                    break
 
 
 def build_model(attention: str, **kwargs) -> TinyGPT:

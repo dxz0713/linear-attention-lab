@@ -28,6 +28,7 @@ from src.training import (
     DEFAULT_NUM_LAYERS,
     DEFAULT_SEED,
     SAMPLE_PROMPTS,
+    add_model_options,
     choose_device,
     ensure_run_dir_writable,
     run_name,
@@ -66,13 +67,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--corpus", type=str, default=DEFAULT_CORPUS, help="语料文件路径")
     parser.add_argument("--overwrite", action="store_true",
                         help="允许覆盖已存在 metrics.json 的运行目录（默认拒绝）")
+    add_model_options(parser)
     return parser.parse_args(argv)
 
 
 def validate_args(args: argparse.Namespace) -> None:
     if args.max_length < 2:
         raise ValueError("--max-length must be >= 2 (T=1 cannot build a next-token target)")
-    positive_ints = ("max_length", "epochs", "batch_size", "d_model", "num_heads", "num_layers", "d_ff")
+    positive_ints = ("max_length", "epochs", "batch_size", "d_model", "num_heads", "num_layers", "d_ff", "chunk_size")
     for name in positive_ints:
         if getattr(args, name) <= 0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
@@ -125,6 +127,10 @@ def main(argv: list[str] | None = None):
         dropout=args.dropout,
         seed=args.seed,
         max_batches=args.max_batches,
+        precision=args.precision,
+        chunk_size=args.chunk_size,
+        linear_kernel=args.linear_kernel,
+        softmax_backend=args.softmax_backend,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)

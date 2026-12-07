@@ -32,6 +32,7 @@ from src.training import (
     DEFAULT_EPOCHS,
     DEFAULT_SEED,
     RunDirectoryExistsError,
+    add_model_options,
 )
 
 
@@ -63,13 +64,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--d-ff", type=int, default=DEFAULT_HYPERPARAMS["d_ff"])
     parser.add_argument("--dropout", type=float, default=DEFAULT_HYPERPARAMS["dropout"])
     parser.add_argument("--lr", type=float, default=DEFAULT_HYPERPARAMS["lr"])
+    add_model_options(parser)
     return parser.parse_args(argv)
 
 
 def validate_args(args: argparse.Namespace) -> None:
     if args.lengths is not None:
         validate_lengths(args.lengths)
-    for name in ("epochs", "batch_size", "d_model", "num_heads", "num_layers", "d_ff"):
+    for name in ("epochs", "batch_size", "d_model", "num_heads", "num_layers", "d_ff", "chunk_size"):
         if getattr(args, name) <= 0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
     if args.max_batches is not None and args.max_batches <= 0:
@@ -86,6 +88,8 @@ def hyperparams(args: argparse.Namespace) -> dict:
     return {
         "d_model": args.d_model, "num_heads": args.num_heads, "num_layers": args.num_layers,
         "d_ff": args.d_ff, "dropout": args.dropout, "lr": args.lr,
+        "precision": args.precision, "chunk_size": args.chunk_size,
+        "linear_kernel": args.linear_kernel, "softmax_backend": args.softmax_backend,
     }
 
 

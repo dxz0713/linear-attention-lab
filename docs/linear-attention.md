@@ -23,7 +23,7 @@ z_i=z_{i-1}+m_i\phi(k_i),\qquad
 y_i=\frac{\phi(q_i)^\top S_i}{\max(\phi(q_i)^\top z_i,\epsilon)}.
 $$
 
-初始 $S_0,z_0$ 为零。实现用块内 `cumsum` 和跨块状态完成同一个前缀和，块大小不限制上下文。query 无效时输出严格为零。整个可见前缀都没有有效 key 时，分子为零，输出也为零。
+初始 $S_0,z_0$ 为零。整段实现并行计算块内三角核矩阵，并在块级汇总上做前缀扫描。缓存解码每步更新 $S,z$ 后计算当前输出。query 无效或可见前缀无有效 key 时输出为零。
 
 该核与 softmax 使用不同的相似度。单测对照显式构造 $A_{ij}=\phi(q_i)^\top\phi(k_j)$ 的二次复杂度实现，验证重排计算、掩码及其梯度；训练后的 loss、吞吐和显存才与 softmax baseline 比较。
 
@@ -54,7 +54,7 @@ y = kernel(q, k, v, key_mask=valid, query_mask=valid)
 | `key_mask` | `(N,Tk)`，布尔 True 为有效 key/value；False 不计入分子和分母 |
 | `query_mask` | `(N,Tq)`，布尔 True 为有效 query；False 输出为零 |
 | `eps` | 默认 `1e-6`；使用分母下界 `clamp_min`，值必须为累积 dtype 中可表示的有限正规正数 |
-| `chunk_size` | 默认 64，只影响因果扫描的分块粒度 |
+| `chunk_size` | 默认 32，控制因果计算的块大小 |
 
 掩码只允许上述二维形状，不自动广播。自注意力 padding 应给两个 mask 传入同一个有效位置掩码；只传 key mask 不会屏蔽相应 query。若外部 API 使用 True 表示 padding，接入时需要取反。
 
@@ -65,7 +65,7 @@ y = kernel(q, k, v, key_mask=valid, query_mask=valid)
 - 模型层负责联合 QKV 投影、多头拆分与合并，以及无 bias 的输出投影；当前注意力核没有参数。
 - 不额外应用 softmax 的 `1/sqrt(D)` 缩放。不要把 softmax 或 attention 权重 dropout 直接插入本核；如需 dropout，可在两种模型的共同层上统一应用并记录位置。
 - 仅支持 padding 与标准因果掩码。不接受任意 `(Tq,Tk)` 成对掩码；任意掩码通常无法复用上述聚合。
-- 尚未提供用于增量生成的公开缓存状态接口；当前生成可先重新计算完整前缀。若增加缓存，需要另测整段/逐 token 输出一致性。
+- `LinearAttention.prefill` 返回整段输出及末尾的 `LinearAttentionState`，后续 token 由 `linear_attention_step` 消费。状态形状为 `S: (N,H,D,Dv)`、`z: (N,H,D)`，低精度输入使用 FP32 状态。可用 `init_linear_attention_state` 从零状态开始。
 - 位置编码由模型层统一选择。为控制变量，可先让两组都使用相同的加性位置编码；若采用 RoPE，应另行明确特征映射前后的处理并测试，不在核心中隐式旋转特征。
 - 数据来源、划分和 token 化由模块 B 确定；保持同一划分、seed=42，防止 repeat 后再划分造成训练/验证泄漏。
 
@@ -73,9 +73,7 @@ y = kernel(q, k, v, key_mask=valid, query_mask=valid)
 
 设特征维 D、value 维 Dv 固定，非因果和因果计算量均为 $O(NHTDD_v)$，未构造完整的 $T\times T$ 注意力矩阵。非因果额外聚合状态为 $O(NHDD_v)$，另需保存输入、特征与输出。
 
-因果块内外积中间量约为 $O(NHCDD_v)$，C 为块大小。无梯度前向仅需保留当前块的聚合中间量、跨块状态及输入输出；训练时原生 autograd 仍需保存各块前缀，总体包含 $O(NHTDD_v)$ 的中间量。分块不会自动得到论文 §3.3.1 定制反向算法的内存收益。
-
-因此目前可确认实现的正确性与线性于 T 的计算结构，尚不能据此声称显存或速度优于优化 softmax。正式比较应使用合理优化的 baseline，统一 dtype、dropout、训练/推理模式、计时同步与峰值显存测量；如果前缀中间量成为瓶颈，再考虑重计算或定制反向内核，并继续用现有测试校验。
+块大小记为 $C$。块内矩阵占用 $O(NHTC)$，块级前缀状态占用 $O(NH\lceil T/C\rceil (DD_v + D))$。训练由 PyTorch autograd 反传。缓存解码每层保存 $O(NH(DD_v + D))$ 的注意力状态。RTX 4060 的实测按 [README 验收命令](../README.md#rtx-4060-模型优化验收)运行。
 
 ## 验证记录
 

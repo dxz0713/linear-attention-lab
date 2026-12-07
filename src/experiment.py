@@ -94,6 +94,7 @@ SUMMARY_COLUMNS = (
     "mean_tokens_per_second", "steady_state_tokens_per_second", "peak_memory_bytes",
     "peak_memory_mib", "steps", "deterministic", "d_model", "num_heads", "num_layers",
     "d_ff", "dropout", "lr", "vocab_size", "train_blocks", "val_blocks", "elapsed_seconds",
+    "precision", "chunk_size", "linear_kernel", "softmax_backend", "fused_optimizer",
 )
 
 ATTENTION_STYLE = {
@@ -221,6 +222,7 @@ def run_experiment(
                     },
                 )
             results.append(metrics)
+            del model
     # 汇总覆盖 output_dir 下所有已有 metrics.json 的运行（含本次刚跑完的），这样分批重跑
     # （例如先全矩阵、再 `--lengths 8 --overwrite`）后 summary 仍包含其余长度。
     all_results = discover_results(output_dir)

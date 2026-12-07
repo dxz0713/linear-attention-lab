@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import argparse
 import platform
 import random
 import subprocess
@@ -33,8 +34,9 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .attention import DEFAULT_CHUNK_SIZE, LINEAR_KERNELS
 from .data import Vocabulary, gpt_inputs_and_labels
-from .models import TinyGPT, build_model
+from .models import SOFTMAX_BACKENDS, TinyGPT, build_model
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402  (必须在选择 Agg 后端之后导入)
@@ -178,6 +180,26 @@ def choose_device(name: str = "auto") -> torch.device:
     return torch.device(name)
 
 
+def add_model_options(parser: argparse.ArgumentParser) -> None:
+    """单次训练与对照实验共用的模型选项。"""
+    parser.add_argument("--precision", choices=("auto", "fp32", "bf16"), default="auto",
+                        help="auto 在支持 BF16 的 CUDA 设备上启用混合精度")
+    parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE, help="线性注意力块长")
+    parser.add_argument("--linear-kernel", choices=LINEAR_KERNELS, default="chunked")
+    parser.add_argument("--softmax-backend", choices=SOFTMAX_BACKENDS, default="sdpa")
+
+
+def resolve_precision(precision: str, device: torch.device) -> str:
+    supports_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    if precision == "auto":
+        return "bf16" if supports_bf16 else "fp32"
+    if precision == "bf16" and device.type == "cuda" and not supports_bf16:
+        raise ValueError("CUDA device does not support bfloat16")
+    if precision not in ("fp32", "bf16"):
+        raise ValueError("precision must be auto, fp32 or bf16")
+    return precision
+
+
 class PeakMemoryTracker:
     """峰值显存记录器：CUDA 返回字节，CPU 返回 None。"""
 
@@ -232,6 +254,8 @@ def train_epoch(
     max_batches: int | None = None,
     max_grad_norm: float = MAX_GRAD_NORM,
     generator: torch.Generator | None = None,
+    precision: str = "fp32",
+    padding_free: bool = False,
 ) -> dict[str, float | int]:
     """训练一个 epoch，返回汇总指标。
 
@@ -264,12 +288,17 @@ def train_epoch(
     start = time.perf_counter()
     for indices in batches:
         input_ids = blocks[indices].to(device, non_blocking=True)
-        inputs, labels, valid = gpt_inputs_and_labels(input_ids, pad_id)
-        optimizer.zero_grad()
-        logits = model(inputs, valid)
-        loss = F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)), labels.reshape(-1), ignore_index=-100
-        )
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
+            if padding_free:
+                inputs, labels = input_ids[:, :-1].contiguous(), input_ids[:, 1:].contiguous()
+                logits = model(inputs, padding_free=True)
+            else:
+                inputs, labels, valid = gpt_inputs_and_labels(input_ids, pad_id)
+                logits = model(inputs, valid)
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)), labels.reshape(-1), ignore_index=-100
+            )
         loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
         optimizer.step()
@@ -301,6 +330,8 @@ def evaluate(
     *,
     batch_size: int = DEFAULT_BATCH_SIZE,
     max_batches: int | None = None,
+    precision: str = "fp32",
+    padding_free: bool = False,
 ) -> dict[str, float | int]:
     """在验证块上计算 loss / accuracy（按有效 token 加权平均，不打乱顺序）。"""
 
@@ -318,31 +349,35 @@ def evaluate(
 
     was_training = model.training
     model.eval()
-    loss_sum = 0.0
-    correct = 0
-    valid_tokens = 0
+    loss_sum = torch.zeros((), device=device)
+    correct = torch.zeros((), dtype=torch.long, device=device)
+    valid_tokens = torch.zeros_like(correct)
     for indices in batches:
         input_ids = blocks[indices].to(device, non_blocking=True)
-        inputs, labels, valid = gpt_inputs_and_labels(input_ids, pad_id)
-        logits = model(inputs, valid)
-        loss_sum += float(
-            F.cross_entropy(
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
+            if padding_free:
+                inputs, labels = input_ids[:, :-1].contiguous(), input_ids[:, 1:].contiguous()
+                logits = model(inputs, padding_free=True)
+            else:
+                inputs, labels, valid = gpt_inputs_and_labels(input_ids, pad_id)
+                logits = model(inputs, valid)
+            loss_sum += F.cross_entropy(
                 logits.reshape(-1, logits.size(-1)),
                 labels.reshape(-1),
                 ignore_index=-100,
                 reduction="sum",
             )
-        )
         mask = labels != -100
-        correct += int(((logits.argmax(dim=-1) == labels) & mask).sum())
-        valid_tokens += int(mask.sum())
+        correct += ((logits.argmax(dim=-1) == labels) & mask).sum()
+        valid_tokens += mask.sum()
     model.train(was_training)
-    if valid_tokens == 0:
+    token_count = int(valid_tokens)
+    if token_count == 0:
         raise RuntimeError("evaluation blocks contain no valid target")
     return {
-        "loss": loss_sum / valid_tokens,
-        "accuracy": correct / valid_tokens,
-        "tokens": valid_tokens,
+        "loss": float(loss_sum) / token_count,
+        "accuracy": int(correct) / token_count,
+        "tokens": token_count,
         "steps": len(batches),
     }
 
@@ -368,6 +403,10 @@ def train_model(
     max_batches: int | None = None,
     max_grad_norm: float = MAX_GRAD_NORM,
     log: Callable[[str], None] | None = print,
+    precision: str = "auto",
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    linear_kernel: str = "chunked",
+    softmax_backend: str = "sdpa",
 ) -> tuple[TinyGPT, list[dict[str, float | int]], dict[str, Any]]:
     """完整训练流程：固定 seed → 建模 → AdamW → 逐 epoch 训练与验证。
 
@@ -378,6 +417,7 @@ def train_model(
     if epochs <= 0:
         raise ValueError("epochs must be positive")
     device = torch.device(device)
+    precision = resolve_precision(precision, device)
     seed_everything(seed)
     model = build_model(
         attention,
@@ -389,8 +429,14 @@ def train_model(
         d_ff=d_ff,
         max_length=max_length,
         dropout=dropout,
+        chunk_size=chunk_size,
+        linear_kernel=linear_kernel,
+        softmax_backend=softmax_backend,
     ).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    fused_optimizer = device.type == "cuda"
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, fused=fused_optimizer)
+    train_padding_free = bool(train_blocks.ne(pad_id).all())
+    val_padding_free = bool(val_blocks.ne(pad_id).all())
     emit = log if log is not None else (lambda message: None)
 
     history: list[dict[str, float | int]] = []
@@ -407,8 +453,11 @@ def train_model(
             max_batches=max_batches,
             max_grad_norm=max_grad_norm,
             generator=generator,
+            precision=precision,
+            padding_free=train_padding_free,
         )
-        val = evaluate(model, val_blocks, batch_size=batch_size)
+        val = evaluate(model, val_blocks, batch_size=batch_size,
+                       precision=precision, padding_free=val_padding_free)
         row = {
             "epoch": epoch,
             "train_loss": stats["loss"],
@@ -444,6 +493,11 @@ def train_model(
         "num_layers": num_layers,
         "d_ff": d_ff,
         "dropout": dropout,
+        "precision": precision,
+        "chunk_size": chunk_size,
+        "linear_kernel": linear_kernel if attention == "linear" else None,
+        "softmax_backend": softmax_backend if attention == "softmax" else None,
+        "fused_optimizer": fused_optimizer,
         "max_grad_norm": max_grad_norm,
         "vocab_size": vocab_size,
         "train_blocks": int(train_blocks.size(0)),
@@ -493,6 +547,9 @@ def save_checkpoint(
                 "d_ff": model.d_ff,
                 "max_length": model.max_length,
                 "dropout": model.dropout_rate,
+                "chunk_size": model.chunk_size,
+                "linear_kernel": model.linear_kernel,
+                "softmax_backend": model.softmax_backend,
             },
             "vocab": list(vocab_itos),
             "args": args_dict,

@@ -101,6 +101,8 @@ def test_softmax_attention_matches_explicit_reference():
         assert torch.count_nonzero(weights[~has_key]) == 0
         module_out = SoftmaxAttention(causal=causal)(q, k, v, key_mask=key_mask, query_mask=query_mask)
         torch.testing.assert_close(module_out, output, rtol=0, atol=0)
+        sdpa_out = SoftmaxAttention(causal=causal, backend="sdpa")(q, k, v, key_mask=key_mask, query_mask=query_mask)
+        torch.testing.assert_close(sdpa_out, output, rtol=1e-12, atol=1e-12)
 
 
 def explicit_softmax_reference(q, k, v, causal, key_mask, query_mask):
@@ -278,6 +280,65 @@ def test_generate_stops_expanding_after_eos():
     out = forced.generate(prompt, 5, eos_id=6)
     assert out.shape == (1, 5)
     assert out[0, -1] == 6
+
+
+@pytest.mark.parametrize("attention", ATTENTIONS)
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("cuda", marks=[
+        pytest.mark.cuda, pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+    ]),
+])
+def test_cached_logits_and_generation_match_rolling_reference(attention, device):
+    model = small_model(attention, max_length=40).to(device).eval()
+    ids = random_ids(batch=3, length=46).to(device)
+    ids[0, 1:4] = 0
+    ids[1, :35] = 0
+    ids[2, 32:37] = 0
+    caches = [None] * model.num_layers
+    with torch.inference_mode():
+        for end in range(35, ids.size(1) + 1):
+            context = ids[:, max(0, end - model.max_length):end]
+            position = 0 if end == 35 or end > model.max_length else end - 1
+            logits = model._cached_logits(context[:, position:], context.ne(0), caches, position, model.max_length)
+            torch.testing.assert_close(logits, model(context)[:, -1], atol=1e-6, rtol=1e-5)
+
+        prompt = ids[:, :35]
+        cached = model.generate(prompt, 10)
+        reference = model.generate(prompt, 10, use_cache=False)
+        assert torch.equal(cached, reference)
+        eos_id = int(reference[0, 35])
+        assert torch.equal(
+            model.generate(prompt, 10, eos_id=eos_id),
+            model.generate(prompt, 10, eos_id=eos_id, use_cache=False),
+        )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("attention", ATTENTIONS)
+def test_cuda_bf16_training_and_cached_logits(attention):
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("GPU does not support bfloat16")
+    model = small_model(attention, max_length=66).cuda()
+    ids = random_ids(batch=2, length=65).cuda()
+    optimizer = torch.optim.AdamW(model.parameters(), fused=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        logits = model(ids[:, :-1].contiguous(), padding_free=True)
+        loss = F.cross_entropy(logits.flatten(0, 1), ids[:, 1:].reshape(-1))
+    assert logits.dtype == torch.bfloat16 and loss.dtype == torch.float32
+    loss.backward()
+    optimizer.step()
+    assert torch.isfinite(model.embedding.token.weight).all()
+
+    caches = [None] * model.num_layers
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        model.eval()
+        mask = ids.ne(0)
+        model._cached_logits(ids[:, :-1], mask[:, :-1], caches, 0, model.max_length, unpadded_prompt=True)
+        actual = model._cached_logits(ids[:, -1:], mask, caches, ids.size(1) - 1, model.max_length)
+        expected = model(ids, padding_free=True)[:, -1]
+        torch.testing.assert_close(actual.float(), expected.float(), atol=5e-3, rtol=3e-2)
 
 
 def test_invalid_configuration_is_rejected():

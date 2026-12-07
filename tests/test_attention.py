@@ -6,7 +6,9 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from src.attention import LinearAttention, elu_feature_map, linear_attention
+from src.attention import (
+    LinearAttention, elu_feature_map, init_linear_attention_state, linear_attention, linear_attention_step,
+)
 
 
 def make_inputs(tq=7, tk=None, dtype=torch.float64):
@@ -353,3 +355,30 @@ def test_cuda_outputs_and_gradients_match_dense_reference(causal, dtype):
     for a, b in zip(actual_grads, expected_grads):
         assert torch.isfinite(a).all()
         torch.testing.assert_close(a.double(), b, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.parametrize("length,split", [(1, 0), (69, 36)])
+@pytest.mark.parametrize("dtype,atol", [(torch.float32, 1e-5), (torch.bfloat16, 3e-2)])
+def test_prefill_and_steps_match_whole_sequence(length, split, dtype, atol):
+    q, k, v = make_inputs(tq=length, dtype=dtype)
+    mask = torch.arange(length).unsqueeze(0).repeat(q.size(0), 1).remainder(5).ne(0)
+    mask[0, 0] = True
+    kernel = LinearAttention(causal=True)
+    output, expected_state = kernel.prefill(q, k, v, mask=mask)
+    state = init_linear_attention_state(2, 3, 4, 5, device=q.device, dtype=q.dtype)
+    pieces = []
+    if split:
+        prefix, state = kernel.prefill(q[:, :, :split], k[:, :, :split], v[:, :, :split], mask=mask[:, :split])
+        pieces.append(prefix)
+    for position in range(split, length):
+        token = slice(position, position + 1)
+        result, state = linear_attention_step(
+            q[:, :, token], k[:, :, token], v[:, :, token], state,
+            key_mask=mask[:, token], query_mask=mask[:, token],
+        )
+        pieces.append(result)
+    torch.testing.assert_close(torch.cat(pieces, dim=2), output, rtol=atol, atol=atol)
+    assert state.S.dtype == state.z.dtype == torch.float32
+    torch.testing.assert_close(state.S, expected_state.S, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(state.z, expected_state.z, rtol=1e-5, atol=1e-5)
+    assert expected_state.S.untyped_storage().nbytes() == expected_state.S.numel() * expected_state.S.element_size()

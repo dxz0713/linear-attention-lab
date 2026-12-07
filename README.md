@@ -65,6 +65,7 @@ linear-attention/
 ├── report-template.md      # 实验报告
 ├── train.py                # 单次训练入口（softmax / linear）
 ├── experiment.py           # 序列长度 × 注意力类型对照实验入口
+├── benchmark.py            # 合成 token 的训练核与缓存推理对照
 ├── .gitignore
 ├── data/
 │   └── tiny_corpus.txt     # 训练语料（与 lab8 同一文件，40 句）
@@ -122,7 +123,19 @@ uv run --frozen --extra cu130 python experiment.py --output-dir outputs/experime
 uv run --frozen --extra cu130 python experiment.py --plot-only --output-dir outputs/experiment
 ```
 
-`pytest` 覆盖核注意力数值与梯度、模型接口与 padding、数据划分与可复现性、实验脚本；在 RTX 4060 上的结果为 `125 passed`（其中 6 项 CUDA 测试真实执行）。模块 A 的 CPU 验证记录见[交接说明](docs/linear-attention.md#验证记录)。`outputs/` 为实验产物目录，已被 `.gitignore` 忽略；正式实验的曲线图与 `summary.csv` 另存于 [`docs/results/`](docs/results/)。
+### RTX 4060 模型优化验收
+
+```powershell
+uv run --frozen --extra cu130 pytest -q
+uv run --frozen --extra cu130 python benchmark.py --device cuda --output outputs/benchmark.csv
+uv run --frozen --extra cu130 python experiment.py --device cuda --corpus data/formal_corpus.txt --output-dir outputs/optimized
+```
+
+正式实验的 `--corpus` 使用实际语料路径。基准使用合成 token，记录原线性核（块长 64）、新版线性核（块长 16、32、64）和 SDPA 的训练吞吐、GPU 前后向耗时及峰值显存。推理用同一模型权重比较全前缀和缓存，报告首 token 延迟、后续解码吞吐、峰值显存与注意力缓存字节数。
+
+训练默认启用块长 32 的线性核和 SDPA softmax，CUDA 自动选择 BF16 混合精度并启用 fused AdamW。可用 `--precision fp32` 对比全精度，用 `--linear-kernel prefix --chunk-size 64` 和 `--softmax-backend explicit` 选择历史注意力实现。正常生成默认启用缓存，调用 `generate(..., use_cache=False)` 可对照全前缀。
+
+历史 GPU 结果来自 `fcff8ae`，当时 `125 passed`（其中 6 项 CUDA 测试真实执行）。对应曲线图与 CSV 见 [`docs/results/`](docs/results/)，优化版使用独立输出目录。
 
 ## 实验计划
 
