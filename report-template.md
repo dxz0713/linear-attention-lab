@@ -2,7 +2,7 @@
 
 > 说明：以下数值均来自 2026-12-07 在 RTX 4060 上的 **v4** 正式运行（提交 `2a55eab`）：锁 SM 2550 MHz / mem 8001 MHz，3 轮完整配对（每轮 linear+SDPA 16 组、linear+explicit 12 组，共 84 组，同一会话内相邻运行）。逐组数据见 `docs/results/summary_v4.csv`（84 行），比值见 `docs/results/summary_v4_ratios.csv`，原始 `metrics.json` / `history.json` 在实验机的 `outputs/formal_v4_paired/r{1,2,3}_{sdpa,explicit}`（已 gitignore）。v1（`fcff8ae` 及更早）、v2（`df6fbe3`/`f4c80f2`）、v3（`c3e69a3`/`2a55eab`）的结果只用于版本沿革，不进入任何结论；核与推理基准 `outputs/benchmark_v3.csv` 是 v3 归档，v4 未重跑。未做过的实验不填写。
 
-> 数据可用性：原始证据包 `docs/results/formal_v4_paired_evidence.zip`（274 489 B，SHA256 `c5f676cf…0b1072`）内含 84 组 `metrics.json` / `history.json` / `samples.txt`、`gpu_telemetry.csv` 与两份 summary；313 MiB 的 full 归档（含 `.pt`）留在本机 `outputs/`，未入库。
+> 数据可用性：原始证据包 `outputs/formal_v4_paired_evidence.zip`（274 489 B，SHA256 `c5f676cf…0b1072`）内含 84 组 `metrics.json` / `history.json` / `samples.txt`、`gpu_telemetry.csv` 与两份 summary；`outputs/` 中只跟踪这个证据包，313 MiB 的 full 归档（含 `.pt`）未入库。
 
 ## 1. 背景
 

@@ -212,7 +212,7 @@ uv run --frozen --extra cu130 python experiment.py --plot-only --output-dir outp
 
 v4 是当前唯一有效的正式结果：SM 锁 2550 MHz、mem 锁 8001 MHz，完整跑 3 轮（r1/r2/r3），每轮两个会话——`*_sdpa`（linear + softmax SDPA，T=128–16384，16 组）与 `*_explicit`（linear + softmax explicit，T=128–4096，12 组），共 **84 组**；每组 20 epoch，未使用 `--max-batches`。吞吐取去掉第 1 个 epoch 的稳态值；**比值一律用同一会话、同一 T 的相邻运行相除**，表中数值为三轮中位数。逐组明细见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv)（84 行），比值见 [`docs/results/summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)；曲线见 [`docs/results/comparison_curves.png`](docs/results/comparison_curves.png)（来自 r1_sdpa）与 [`docs/results/three_way_throughput.png`](docs/results/three_way_throughput.png)（6 个 v4 目录，`--three-way-explicit-max 2048`：explicit 只画到 2048，之后为虚线 O(T²) 预测）。图中点/标注为每 T 三轮均值、误差棒 min–max；本页表格与 CSV 为中位数。
 
-原始证据包（274 489 B）：[`docs/results/formal_v4_paired_evidence.zip`](docs/results/formal_v4_paired_evidence.zip)，SHA256 `c5f676cf…0b1072`；内含 84 组 `metrics.json` / `history.json` / `samples.txt`、`gpu_telemetry.csv` 与两份 summary。313 MiB 的 full 归档（含 `.pt` checkpoint）不入库，留在本机 `outputs/`。
+原始证据包（274 489 B）：[`outputs/formal_v4_paired_evidence.zip`](outputs/formal_v4_paired_evidence.zip)，SHA256 `c5f676cf…0b1072`；内含 84 组 `metrics.json` / `history.json` / `samples.txt`、`gpu_telemetry.csv` 与两份 summary。`outputs/` 中只跟踪这个证据包；313 MiB 的 full 归档（含 `.pt` checkpoint）不入库，留在本机。
 
 **两组独立对比图**（均取 r1 代表轮；linear/explicit 的 loss 轨迹三轮逐位相同、SDPA 相对差 ≤0.11%，r1 曲线可代表整体）：
 
