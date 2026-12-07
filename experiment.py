@@ -20,7 +20,12 @@ from pathlib import Path
 from src.experiment import (
     DEFAULT_HYPERPARAMS,
     DEFAULT_LENGTHS,
+    INFERENCE_CACHE_FIGURE,
+    INFERENCE_DECODE_FIGURE,
+    load_benchmark_rows,
     load_results,
+    plot_inference_cache,
+    plot_inference_decode,
     plot_results,
     run_experiment,
     validate_lengths,
@@ -63,6 +68,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "写 summary_multiseed.csv（均值±标准差）")
     parser.add_argument("--multiseed-csv", type=str, default=None,
                         help="summary_multiseed.csv 的输出路径（默认 <第一个目录>/summary_multiseed.csv）")
+    parser.add_argument("--train-blocks", type=int, default=None,
+                        help="训练块数基准（默认 128；长 T 下会自动减少以满足 repeats == 1）")
+    parser.add_argument("--val-blocks", type=int, default=None,
+                        help="验证块数基准（默认 16；长 T 下同样自动减少）")
+    parser.add_argument("--no-adapt-batch-size", dest="adapt_batch_size", action="store_false",
+                        help="关闭按 T 缩小 batch（默认开启：2048→8、4096→4，保证 16 384 token/步）")
+    parser.add_argument("--inference-csv", type=str, default=None,
+                        help="只根据 benchmark CSV 画推理缓存/解码两张图（不训练）")
+    parser.add_argument("--inference-plot-dir", type=str, default="docs/results",
+                        help="推理图的输出目录（默认 docs/results）")
+    parser.add_argument("--cache-batch", type=int, default=None,
+                        help="推理作图使用的 decode batch（默认 4；不存在时取最大的可用值）")
     # 固定超参数（README 锁定的默认值）；暴露为参数只为 smoke / 测试用小模型。
     parser.add_argument("--d-model", type=int, default=DEFAULT_HYPERPARAMS["d_model"])
     parser.add_argument("--num-heads", type=int, default=DEFAULT_HYPERPARAMS["num_heads"])
@@ -79,6 +96,10 @@ def validate_args(args: argparse.Namespace) -> None:
         validate_lengths(args.lengths)
     for name in ("epochs", "batch_size", "d_model", "num_heads", "num_layers", "d_ff", "chunk_size"):
         if getattr(args, name) <= 0:
+            raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    for name in ("train_blocks", "val_blocks"):
+        value = getattr(args, name)
+        if value is not None and value <= 0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
     if args.max_batches is not None and args.max_batches <= 0:
         raise ValueError("--max-batches must be positive")
@@ -109,6 +130,14 @@ def main(argv: list[str] | None = None) -> list[dict]:
         written = write_multiseed_summary(args.multiseed_dirs, path)
         print(f"multiseed summary -> {written}")
         return []
+    if args.inference_csv:
+        rows = load_benchmark_rows(args.inference_csv)
+        plot_dir = Path(args.inference_plot_dir)
+        plot_dir.mkdir(parents=True, exist_ok=True)
+        cache_path = plot_inference_cache(rows, plot_dir / INFERENCE_CACHE_FIGURE, batch=args.cache_batch)
+        decode_path = plot_inference_decode(rows, plot_dir / INFERENCE_DECODE_FIGURE, batch=args.cache_batch)
+        print(f"inference figures -> {cache_path}, {decode_path}")
+        return []
     if args.plot_only:
         # 自动发现 output_dir 下所有带 metrics.json 的运行；--lengths 只做过滤；smoke 默认排除。
         results = load_results(args.output_dir, lengths=args.lengths)
@@ -129,6 +158,9 @@ def main(argv: list[str] | None = None) -> list[dict]:
         overwrite=args.overwrite,
         corpus=args.corpus,
         hyperparams=hyperparams(args),
+        train_blocks=args.train_blocks,
+        val_blocks=args.val_blocks,
+        adapt_batch_size=args.adapt_batch_size,
     )
     csv_path = Path(args.output_dir) / "summary.csv"
     with csv_path.open(encoding="utf-8", newline="") as handle:

@@ -33,6 +33,7 @@ __all__ = [
     "SPECIAL_TOKENS",
     "DatasetBundle",
     "Vocabulary",
+    "adaptive_block_count",
     "build_dataset",
     "encode_sentences",
     "gpt_inputs_and_labels",
@@ -202,6 +203,28 @@ def repeat_count(sentence_ids: Sequence[Sequence[int]], block_length: int, num_b
     return math.ceil(num_blocks * block_length / total)
 
 
+def adaptive_block_count(stream_tokens: int, block_length: int, base_blocks: int) -> int:
+    """在 ``repeats == 1`` 前提下，取不超过 ``base_blocks`` 的最大块数。
+
+    长序列（例如 T=4096）下 128 块 × T 会超过语料的 token 数，此时按
+    ``min(base_blocks, 可用 token // T)`` 减少块数，而不是重复文本绕过断言。
+    """
+
+    if isinstance(block_length, bool) or not isinstance(block_length, int) or block_length <= 0:
+        raise ValueError("block_length must be a positive integer")
+    if isinstance(base_blocks, bool) or not isinstance(base_blocks, int) or base_blocks <= 0:
+        raise ValueError("base_blocks must be a positive integer")
+    if stream_tokens <= 0:
+        raise ValueError("cannot pack an empty token stream")
+    capacity = stream_tokens // block_length
+    if capacity < 1:
+        raise ValueError(
+            f"a {stream_tokens}-token stream cannot fill one block of {block_length} tokens; "
+            "use a shorter sequence length or a larger corpus"
+        )
+    return min(base_blocks, capacity)
+
+
 def pack_blocks(
     sentence_ids: Sequence[Sequence[int]],
     block_length: int,
@@ -260,13 +283,17 @@ def build_dataset(
     smoke: bool = False,
     *,
     require_unique_blocks: bool = False,
+    train_blocks: int | None = None,
+    val_blocks: int | None = None,
 ) -> DatasetBundle:
     """构建训练/验证 token 块，返回 :class:`DatasetBundle`。
 
     词表始终在全部句子上构建（固定分词器）；``smoke=True`` 时只取语料前
     ``SMOKE_SENTENCES`` 句参与划分与打包，并把块数缩小为 32 / 8，且允许重复填充。
     ``require_unique_blocks=True``（正式实验使用）时要求两个划分的重复次数都为 1，
-    语料不足会直接报错。
+    并按 :func:`adaptive_block_count` 在语料不足时减少块数（长 T 场景），语料仍不足以
+    填满一个块时直接报错。``train_blocks`` / ``val_blocks`` 可显式指定基准块数，
+    默认训练 128、验证 16。
     """
 
     sentences = load_corpus(corpus_path)
@@ -277,13 +304,18 @@ def build_dataset(
     train_ids = encode_sentences(train_sentences, vocab)
     val_ids = encode_sentences(val_sentences, vocab)
     allow_repeat = smoke or not require_unique_blocks
-    num_train = SMOKE_TRAIN_BLOCKS if smoke else TRAIN_BLOCKS
-    num_val = SMOKE_VAL_BLOCKS if smoke else VAL_BLOCKS
-    train_blocks = pack_blocks(train_ids, max_length, num_train, allow_repeat=allow_repeat)
-    val_blocks = pack_blocks(val_ids, max_length, num_val, allow_repeat=allow_repeat)
+    base_train = SMOKE_TRAIN_BLOCKS if smoke else (TRAIN_BLOCKS if train_blocks is None else train_blocks)
+    base_val = SMOKE_VAL_BLOCKS if smoke else (VAL_BLOCKS if val_blocks is None else val_blocks)
+    if require_unique_blocks and not smoke:
+        num_train = adaptive_block_count(token_count(train_ids), max_length, base_train)
+        num_val = adaptive_block_count(token_count(val_ids), max_length, base_val)
+    else:
+        num_train, num_val = base_train, base_val
+    train_blocks_tensor = pack_blocks(train_ids, max_length, num_train, allow_repeat=allow_repeat)
+    val_blocks_tensor = pack_blocks(val_ids, max_length, num_val, allow_repeat=allow_repeat)
     return DatasetBundle(
-        train_blocks=train_blocks,
-        val_blocks=val_blocks,
+        train_blocks=train_blocks_tensor,
+        val_blocks=val_blocks_tensor,
         vocab=vocab,
         train_sentences=tuple(train_sentences),
         val_sentences=tuple(val_sentences),

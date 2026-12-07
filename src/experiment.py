@@ -57,11 +57,18 @@ __all__ = [
     "ATTENTIONS",
     "DEFAULT_HYPERPARAMS",
     "DEFAULT_LENGTHS",
+    "INFERENCE_CACHE_FIGURE",
+    "INFERENCE_DECODE_FIGURE",
     "REQUIRED_METRIC_FIELDS",
     "SUMMARY_COLUMNS",
+    "TOKENS_PER_STEP",
+    "adaptive_batch_size",
     "discover_results",
+    "load_benchmark_rows",
     "load_results",
     "plot_comparison_curves",
+    "plot_inference_cache",
+    "plot_inference_decode",
     "plot_loss_curves",
     "plot_results",
     "run_directory",
@@ -73,6 +80,9 @@ __all__ = [
 
 ATTENTIONS = ("softmax", "linear")
 DEFAULT_LENGTHS = (128, 256, 512, 1024)
+# 自适应 batch 的目标：每个优化步最多处理这么多 token。长序列（2048/4096）下按此上限
+# 缩小 batch（2048→8、4096→4），保证三组基线用完全相同的 batch，且显存不溢出。
+TOKENS_PER_STEP = 16384
 DEFAULT_HYPERPARAMS: dict[str, Any] = dict(
     d_model=DEFAULT_D_MODEL, num_heads=DEFAULT_NUM_HEADS, num_layers=DEFAULT_NUM_LAYERS,
     d_ff=DEFAULT_D_FF, dropout=DEFAULT_DROPOUT, lr=DEFAULT_LR,
@@ -119,6 +129,18 @@ def validate_lengths(lengths: Sequence[int]) -> tuple[int, ...]:
     return values
 
 
+def adaptive_batch_size(requested: int, max_length: int) -> int:
+    """按 ``TOKENS_PER_STEP`` 上限缩小 batch：``min(requested, max(1, TOKENS_PER_STEP // T))``。
+
+    128–1024 保持请求值（默认 16）；2048 → 8；4096 → 4。同一 T 下三种基线使用同一个
+    batch，因此比较仍然只改变注意力实现。
+    """
+
+    if max_length <= 0:
+        raise ValueError("max_length must be positive")
+    return max(1, min(int(requested), TOKENS_PER_STEP // max(1, int(max_length))))
+
+
 def run_directory(
     output_dir: str | Path,
     attention: str,
@@ -147,11 +169,19 @@ def run_experiment(
     save_checkpoints: bool = True,
     log: Callable[[str], None] | None = print,
     hyperparams: Mapping[str, Any] | None = None,
+    train_blocks: int | None = None,
+    val_blocks: int | None = None,
+    adapt_batch_size: bool = True,
 ) -> list[dict[str, Any]]:
     """按「长度 → 注意力」顺序运行完整矩阵，返回每组运行的 metrics（按运行顺序）。
 
     运行前先检查全部目标目录：任一目录已有 ``metrics.json`` 且未 ``overwrite`` 时，
     在开始任何训练之前报错，不会留下部分完成的矩阵。
+
+    ``adapt_batch_size=True`` 时每个 T 的 batch 按 :func:`adaptive_batch_size` 缩小
+    （2048→8、4096→4），实际值记录在 ``batch_size``，请求值记录在
+    ``batch_size_requested``；``train_blocks`` / ``val_blocks`` 只改基准块数，
+    实际块数仍受 ``repeats == 1`` 约束并记录在 ``train_blocks`` / ``val_blocks``。
     """
 
     lengths = validate_lengths(lengths)
@@ -176,10 +206,20 @@ def run_experiment(
 
     results: list[dict[str, Any]] = []
     for length in lengths:
+        batch = adaptive_batch_size(batch_size, length) if adapt_batch_size else int(batch_size)
         # 同一长度下两种注意力共用同一份数据块（同一 seed 的同一划分）。
-        # 正式运行要求 repeats == 1：验证块里不能再出现为凑块数而重复的文本。
-        dataset = build_dataset(corpus, length, seed=seed, smoke=smoke,
-                                require_unique_blocks=not smoke)
+        # 正式运行要求 repeats == 1：验证块里不能再出现为凑块数而重复的文本；
+        # 长 T 下块数按可用 token 自动减少（4096 → 训练 64 块），断言不关闭。
+        dataset = build_dataset(
+            corpus, length, seed=seed, smoke=smoke, require_unique_blocks=not smoke,
+            train_blocks=train_blocks, val_blocks=val_blocks,
+        )
+        if batch != batch_size:
+            emit(f"    batch_size adapted: {batch_size} -> {batch} for T={length} "
+                 f"(<= {TOKENS_PER_STEP} tokens per step)")
+        emit(f"    dataset: train_blocks={dataset.train_blocks.size(0)}, "
+             f"val_blocks={dataset.val_blocks.size(0)}, "
+             f"repeats={dataset.train_repeats}/{dataset.val_repeats}")
         for attention in ATTENTIONS:
             run_dir = ensure_run_dir_writable(
                 run_directory(output_dir, attention, length, smoke=smoke, max_batches=max_batches),
@@ -195,7 +235,7 @@ def run_experiment(
                 max_length=length,
                 device=resolved_device,
                 epochs=epochs,
-                batch_size=batch_size,
+                batch_size=batch,
                 seed=seed,
                 max_batches=max_batches,
                 log=emit,
@@ -209,6 +249,8 @@ def run_experiment(
                 "val_sentences": len(dataset.val_sentences),
                 "train_repeats": dataset.train_repeats,
                 "val_repeats": dataset.val_repeats,
+                "batch_size_requested": int(batch_size),
+                "batch_size_adapted": bool(batch != batch_size),
                 "output_dir": str(run_dir),
             }
             missing = set(REQUIRED_METRIC_FIELDS) - set(metrics)
@@ -564,6 +606,153 @@ def plot_loss_curves(
     axis.grid(alpha=0.3)
     axis.legend()
     figure.tight_layout()
+    figure.savefig(Path(path), dpi=160)
+    plt.close(figure)
+    return Path(path)
+
+
+# ---------------------------------------------------------------- 推理基准作图
+
+_BENCHMARK_NUMERIC = (
+    "length", "batch_size", "new_tokens", "first_token_ms", "decode_tokens_per_second",
+    "peak_memory_bytes", "attention_cache_bytes", "train_tokens_per_second",
+    "train_forward_ms", "train_backward_ms", "chunk_size",
+)
+INFERENCE_CACHE_FIGURE = "inference_cache.png"
+INFERENCE_DECODE_FIGURE = "inference_decode.png"
+
+
+def load_benchmark_rows(path: str | Path) -> list[dict[str, Any]]:
+    """读取 ``benchmark.py`` 写出的 CSV，把已知数值列转成 float/int；空值保持 None。"""
+
+    rows: list[dict[str, Any]] = []
+    with Path(path).open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            parsed: dict[str, Any] = dict(row)
+            for key in _BENCHMARK_NUMERIC:
+                if key in parsed:
+                    value = parsed[key]
+                    if value in ("", None):
+                        parsed[key] = None
+                    else:
+                        parsed[key] = float(value)
+            rows.append(parsed)
+    if not rows:
+        raise ValueError(f"benchmark csv is empty: {path}")
+    return rows
+
+
+def _pick_decode_batch(rows: Sequence[Mapping[str, Any]], batch: int | None) -> int:
+    """选择作图用的 decode batch：显式给定优先，否则用 4（报告锚点），没有就用最大的可用值。"""
+
+    available = sorted({int(row["batch_size"]) for row in rows
+                        if row.get("mode") == "generate" and _usable(row.get("batch_size"))})
+    if not available:
+        raise ValueError("benchmark csv has no generate rows")
+    if batch is not None:
+        if batch not in available:
+            raise ValueError(f"batch {batch} not in benchmark csv; available: {available}")
+        return batch
+    return 4 if 4 in available else available[-1]
+
+
+def _generate_series(
+    rows: Sequence[Mapping[str, Any]], attention: str, implementation: str,
+    field: str, batch: int,
+) -> list[tuple[int, float]]:
+    points = [
+        (int(row["length"]), float(row[field]))
+        for row in rows
+        if row.get("mode") == "generate" and row.get("attention") == attention
+        and row.get("implementation") == implementation and int(row["batch_size"]) == batch
+        and _usable(row.get(field))
+    ]
+    return sorted(points)
+
+
+def plot_inference_cache(
+    rows: Sequence[Mapping[str, Any]], path: str | Path, *, batch: int | None = None
+) -> Path:
+    """缓存大小随序列长度变化：linear 状态缓存 vs softmax KV cache（纵轴对数刻度）。
+
+    每条线对应一种注意力在 ``implementation == "cached"`` 下的 ``attention_cache_bytes``。
+    缓存按 batch 线性增长，因此只画一个 batch（默认 4），并在图注中说明。
+    """
+
+    chosen = _pick_decode_batch(rows, batch)
+    figure, axis = plt.subplots(figsize=(7.2, 4.6))
+    for attention in ("linear", "softmax"):
+        points = _generate_series(rows, attention, "cached", "attention_cache_bytes", chosen)
+        if not points:
+            continue
+        color, marker = ATTENTION_STYLE[attention]["color"], ATTENTION_STYLE[attention]["marker"]
+        axis.plot([t for t, _ in points], [y for _, y in points], marker=marker, color=color,
+                  label=f"{attention} cached")
+    axis.set_yscale("log")
+    axis.set(title="Attention cache size vs. sequence length (cached decode)",
+             xlabel="sequence length T", ylabel="attention_cache_bytes (log scale)")
+    axis.grid(alpha=0.3, which="both")
+    axis.legend()
+    ratio = _cache_ratio(rows, chosen)
+    note = f"batch = {chosen}; cache scales linearly with batch. "
+    if ratio is not None:
+        note += f"At the longest T, softmax / linear = {ratio:.0f}x."
+    figure.text(0.5, 0.01, note, ha="center", va="bottom", fontsize=8, color="tab:gray")
+    figure.tight_layout(rect=(0, 0.05, 1, 1))
+    figure.savefig(Path(path), dpi=160)
+    plt.close(figure)
+    return Path(path)
+
+
+def _cache_ratio(rows: Sequence[Mapping[str, Any]], batch: int) -> float | None:
+    """最长 T 下 softmax 与 linear 的注意力缓存字节数之比。"""
+
+    lengths = sorted({int(row["length"]) for row in rows if row.get("mode") == "generate"})
+    if not lengths:
+        return None
+    longest = lengths[-1]
+    values = {}
+    for attention in ("linear", "softmax"):
+        points = dict(_generate_series(rows, attention, "cached", "attention_cache_bytes", batch))
+        if longest not in points or points[longest] <= 0:
+            return None
+        values[attention] = points[longest]
+    return values["softmax"] / values["linear"]
+
+
+def plot_inference_decode(
+    rows: Sequence[Mapping[str, Any]], path: str | Path, *, batch: int | None = None
+) -> Path:
+    """解码吞吐随序列长度变化：linear/softmax × cached/full 共四条线。"""
+
+    chosen = _pick_decode_batch(rows, batch)
+    figure, axis = plt.subplots(figsize=(7.6, 4.8))
+    styles = {
+        ("linear", "cached"): dict(color=ATTENTION_STYLE["linear"]["color"], linestyle="-",
+                                   marker=ATTENTION_STYLE["linear"]["marker"]),
+        ("linear", "full"): dict(color=ATTENTION_STYLE["linear"]["color"], linestyle="--",
+                                 marker=ATTENTION_STYLE["linear"]["marker"]),
+        ("softmax", "cached"): dict(color=ATTENTION_STYLE["softmax"]["color"], linestyle="-",
+                                    marker=ATTENTION_STYLE["softmax"]["marker"]),
+        ("softmax", "full"): dict(color=ATTENTION_STYLE["softmax"]["color"], linestyle="--",
+                                  marker=ATTENTION_STYLE["softmax"]["marker"]),
+    }
+    for (attention, implementation), style in styles.items():
+        points = _generate_series(rows, attention, implementation, "decode_tokens_per_second", chosen)
+        if not points:
+            continue
+        axis.plot([t for t, _ in points], [y for _, y in points],
+                  label=f"{attention} {'cached' if implementation == 'cached' else 'full prefix'}",
+                  **style)
+    axis.set(title=f"Decode throughput vs. sequence length (batch = {chosen})",
+             xlabel="sequence length T", ylabel="decode tokens/s (higher is better)")
+    axis.grid(alpha=0.3)
+    axis.legend(fontsize=8)
+    figure.text(0.5, 0.01,
+                "new_tokens = 64 per run, greedy decode; cached = stateful linear cache / KV cache, "
+                "full = recompute the whole prefix every step.",
+                ha="center", va="bottom", fontsize=8, color="tab:gray")
+    figure.tight_layout(rect=(0, 0.05, 1, 1))
     figure.savefig(Path(path), dpi=160)
     plt.close(figure)
     return Path(path)

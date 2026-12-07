@@ -8,14 +8,20 @@ import pytest
 import torch
 
 import experiment
-from src.data import build_dataset
+from src.data import adaptive_block_count, build_dataset
 from src.experiment import (
     ATTENTIONS,
+    INFERENCE_CACHE_FIGURE,
+    INFERENCE_DECODE_FIGURE,
     REQUIRED_METRIC_FIELDS,
     SUMMARY_COLUMNS,
+    adaptive_batch_size,
     discover_results,
+    load_benchmark_rows,
     load_results,
     plot_comparison_curves,
+    plot_inference_cache,
+    plot_inference_decode,
     run_directory,
     validate_lengths,
     write_multiseed_summary,
@@ -207,23 +213,23 @@ def test_length_validation():
         experiment.main(["--output-dir", "unused", "--d-model", "18", "--num-heads", "4", "--device", "cpu"])
 
 
-def test_formal_runs_require_repeats_one(tmp_path):
-    # 正式实验：小语料凑不满 128 个块，必须报错而不是悄悄重复文本。
-    with pytest.raises(ValueError, match="repeats == 1"):
-        build_dataset(TINY_CORPUS, 32, require_unique_blocks=True)
-    dataset = build_dataset(FORMAL_CORPUS, 32, require_unique_blocks=True)
-    assert dataset.train_repeats == 1 and dataset.val_repeats == 1
-    assert dataset.train_blocks.shape == (128, 32) and dataset.val_blocks.shape == (16, 32)
-    # smoke 模式允许重复（小语料只用于冒烟）。
-    smoke = build_dataset(TINY_CORPUS, 32, smoke=True)
-    assert smoke.train_repeats > 1
-    # 走 CLI 时同样在开始训练前就失败，不会留下半成品目录。
-    with pytest.raises(ValueError, match="repeats == 1"):
+def test_formal_runs_keep_repeats_one_but_reduce_blocks(tmp_path):
+    # 正式实验禁止靠重复文本凑块：小语料现在自动减块（不重复），而不是静默重复。
+    reduced = build_dataset(TINY_CORPUS, 32, require_unique_blocks=True)
+    assert reduced.train_blocks.size(0) < 128
+    assert reduced.train_repeats == 1 and reduced.val_repeats == 1
+    # 语料连一个块都填不满时必须报错，断言没有被关闭，也没有被自适应规则绕过。
+    with pytest.raises(ValueError, match="cannot fill one block"):
+        build_dataset(TINY_CORPUS, 4096, require_unique_blocks=True)
+    with pytest.raises(ValueError, match="cannot fill one block"):
         experiment.main([
-            "--output-dir", str(tmp_path), "--corpus", str(TINY_CORPUS), "--lengths", "8",
+            "--output-dir", str(tmp_path), "--corpus", str(TINY_CORPUS), "--lengths", "4096",
             "--epochs", "1", "--device", "cpu", *SMALL_MODEL,
         ])
     assert not list(tmp_path.glob("*/metrics.json"))
+    # smoke 模式允许重复（小语料只用于冒烟）。
+    smoke = build_dataset(TINY_CORPUS, 32, smoke=True)
+    assert smoke.train_repeats > 1
 
 
 def test_discover_results_excludes_smoke_by_default(tmp_path):
@@ -279,3 +285,189 @@ def test_multiseed_summary_reports_mean_and_std(tmp_path):
     (tmp_path / "s42" / "softmax_T64" / "metrics.json").write_text(json.dumps(mixed), encoding="utf-8")
     with pytest.raises(ValueError, match="different epochs"):
         write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms2.csv")
+
+
+def test_adaptive_block_count_keeps_repeats_one_for_long_sequences():
+    # 规则本身：不超过基准块数，且不超过语料可容纳的块数。
+    assert adaptive_block_count(262_327, 4096, 128) == 64  # 262 327 // 4096 = 64
+    assert adaptive_block_count(262_327, 2048, 128) == 128
+    assert adaptive_block_count(66_154, 4096, 16) == 16
+    with pytest.raises(ValueError, match="cannot fill one block"):
+        adaptive_block_count(1024, 4096, 128)
+    # 正式数据：T=4096 自动减到 64/16 块，repeats 仍为 1，断言没有被绕过。
+    long_dataset = build_dataset(FORMAL_CORPUS, 4096, require_unique_blocks=True)
+    assert long_dataset.train_blocks.shape == (64, 4096)
+    assert long_dataset.val_blocks.shape == (16, 4096)
+    assert long_dataset.train_repeats == 1 and long_dataset.val_repeats == 1
+    # T=2048 仍是 128/16 块。
+    mid = build_dataset(FORMAL_CORPUS, 2048, require_unique_blocks=True)
+    assert mid.train_blocks.shape == (128, 2048) and mid.val_blocks.shape == (16, 2048)
+    assert mid.train_repeats == 1 and mid.val_repeats == 1
+
+
+def test_adaptive_batch_size_rule():
+    for requested, length, expected in (
+        (16, 128, 16), (16, 512, 16), (16, 1024, 16), (16, 2048, 8), (16, 4096, 4),
+        (16, 8192, 2), (4, 4096, 4), (32, 1024, 16),
+    ):
+        assert adaptive_batch_size(requested, length) == expected
+    with pytest.raises(ValueError):
+        adaptive_batch_size(16, 0)
+
+
+def test_long_sequence_run_records_adapted_batch_and_blocks(tmp_path):
+    # 小规模验证记录路径：请求 batch 32、T=1024 → 实际 16（16384 / 1024）；块数用 --train-blocks 限制。
+    results = experiment.main([
+        "--output-dir", str(tmp_path), "--lengths", "1024", "--epochs", "1", "--max-batches", "1",
+        "--batch-size", "32", "--train-blocks", "2", "--val-blocks", "1",
+        "--device", "cpu", "--corpus", str(FORMAL_CORPUS), *SMALL_MODEL,
+    ])
+    assert len(results) == 2
+    for row in results:
+        assert row["batch_size"] == 16 and row["batch_size_requested"] == 32
+        assert row["batch_size_adapted"] is True
+        assert row["train_blocks"] == 2 and row["val_blocks"] == 1
+        assert row["train_repeats"] == 1 and row["val_repeats"] == 1
+        assert row["steps"] == 1  # 只有 1 个 batch（max-batches=1）
+    # --no-adapt-batch-size 关闭后按请求值记录。
+    closed = experiment.main([
+        "--output-dir", str(tmp_path / "fixed"), "--lengths", "1024", "--epochs", "1",
+        "--max-batches", "1", "--batch-size", "32", "--train-blocks", "2", "--val-blocks", "1",
+        "--no-adapt-batch-size", "--device", "cpu", "--corpus", str(FORMAL_CORPUS), *SMALL_MODEL,
+    ])
+    assert all(row["batch_size"] == 32 and row["batch_size_adapted"] is False for row in closed)
+
+
+def _write_benchmark_csv(path: Path) -> None:
+    header = ("device,precision,torch_version,cuda_version,git_commit,device_name,mode,attention,"
+              "implementation,length,batch_size,new_tokens,first_token_ms,decode_tokens_per_second,"
+              "peak_memory_bytes,attention_cache_bytes")
+    rows = []
+    for batch in (1, 4):
+        for attention in ("linear", "softmax"):
+            for length in (1024, 4096):
+                cache = 8704 * batch if attention == "linear" else 2176 * length * batch
+                for implementation in ("full", "cached"):
+                    cache_bytes = cache if implementation == "cached" else 0
+                    decode = 1000.0 if implementation == "cached" else 800.0
+                    rows.append(
+                        f"cuda,bf16,2.14.1+cu130,13.0,deadbee,RTX,generate,{attention},{implementation},"
+                        f"{length},{batch},64,2.5,{decode},1000000,{cache_bytes}"
+                    )
+    path.write_text("\n".join([header, *rows]) + "\n", encoding="utf-8")
+
+
+def test_inference_plots_from_benchmark_csv(tmp_path):
+    csv_path = tmp_path / "benchmark.csv"
+    _write_benchmark_csv(csv_path)
+    rows = load_benchmark_rows(csv_path)
+    assert len(rows) == 16 and rows[0]["length"] == 1024.0
+    cache_path = plot_inference_cache(rows, tmp_path / INFERENCE_CACHE_FIGURE)
+    decode_path = plot_inference_decode(rows, tmp_path / INFERENCE_DECODE_FIGURE)
+    for path in (cache_path, decode_path):
+        assert path.is_file() and path.stat().st_size > 0
+    assert cache_path.name == "inference_cache.png" and decode_path.name == "inference_decode.png"
+    # 默认 batch=4；显式指定不存在的 batch 要报错。
+    plot_inference_cache(rows, tmp_path / "b1.png", batch=1)
+    with pytest.raises(ValueError, match="not in benchmark csv"):
+        plot_inference_cache(rows, tmp_path / "bad.png", batch=3)
+    # CLI 入口：只画图，不训练。
+    experiment.main([
+        "--inference-csv", str(csv_path), "--inference-plot-dir", str(tmp_path / "figs"),
+        "--cache-batch", "4",
+    ])
+    assert (tmp_path / "figs" / INFERENCE_CACHE_FIGURE).is_file()
+    assert (tmp_path / "figs" / INFERENCE_DECODE_FIGURE).is_file()
+
+
+def test_adaptive_block_count_keeps_repeats_one_for_long_sequences():
+    # 规则本身：不超过基准块数，且不超过语料可容纳的块数。
+    assert adaptive_block_count(262_327, 4096, 128) == 64  # 262 327 // 4096 = 64
+    assert adaptive_block_count(262_327, 2048, 128) == 128
+    assert adaptive_block_count(66_154, 4096, 16) == 16
+    with pytest.raises(ValueError, match="cannot fill one block"):
+        adaptive_block_count(1024, 4096, 128)
+    # 正式数据：T=4096 自动减到 64/16 块，repeats 仍为 1，断言没有被绕过。
+    long_dataset = build_dataset(FORMAL_CORPUS, 4096, require_unique_blocks=True)
+    assert long_dataset.train_blocks.shape == (64, 4096)
+    assert long_dataset.val_blocks.shape == (16, 4096)
+    assert long_dataset.train_repeats == 1 and long_dataset.val_repeats == 1
+    # T=2048 仍是 128/16 块。
+    mid = build_dataset(FORMAL_CORPUS, 2048, require_unique_blocks=True)
+    assert mid.train_blocks.shape == (128, 2048) and mid.val_blocks.shape == (16, 2048)
+    assert mid.train_repeats == 1 and mid.val_repeats == 1
+
+
+def test_adaptive_batch_size_rule():
+    for requested, length, expected in (
+        (16, 128, 16), (16, 512, 16), (16, 1024, 16), (16, 2048, 8), (16, 4096, 4),
+        (16, 8192, 2), (4, 4096, 4), (32, 1024, 16),
+    ):
+        assert adaptive_batch_size(requested, length) == expected
+    with pytest.raises(ValueError):
+        adaptive_batch_size(16, 0)
+
+
+def test_long_sequence_run_records_adapted_batch_and_blocks(tmp_path):
+    # 小规模验证记录路径：请求 batch 32、T=1024 → 实际 16（16384 / 1024）；块数用 --train-blocks 限制。
+    results = experiment.main([
+        "--output-dir", str(tmp_path), "--lengths", "1024", "--epochs", "1", "--max-batches", "1",
+        "--batch-size", "32", "--train-blocks", "2", "--val-blocks", "1",
+        "--device", "cpu", "--corpus", str(FORMAL_CORPUS), *SMALL_MODEL,
+    ])
+    assert len(results) == 2
+    for row in results:
+        assert row["batch_size"] == 16 and row["batch_size_requested"] == 32
+        assert row["batch_size_adapted"] is True
+        assert row["train_blocks"] == 2 and row["val_blocks"] == 1
+        assert row["train_repeats"] == 1 and row["val_repeats"] == 1
+        assert row["steps"] == 1  # 只有 1 个 batch（max-batches=1）
+    # --no-adapt-batch-size 关闭后按请求值记录。
+    closed = experiment.main([
+        "--output-dir", str(tmp_path / "fixed"), "--lengths", "1024", "--epochs", "1",
+        "--max-batches", "1", "--batch-size", "32", "--train-blocks", "2", "--val-blocks", "1",
+        "--no-adapt-batch-size", "--device", "cpu", "--corpus", str(FORMAL_CORPUS), *SMALL_MODEL,
+    ])
+    assert all(row["batch_size"] == 32 and row["batch_size_adapted"] is False for row in closed)
+
+
+def _write_benchmark_csv(path: Path) -> None:
+    header = ("device,precision,torch_version,cuda_version,git_commit,device_name,mode,attention,"
+              "implementation,length,batch_size,new_tokens,first_token_ms,decode_tokens_per_second,"
+              "peak_memory_bytes,attention_cache_bytes")
+    rows = []
+    for batch in (1, 4):
+        for attention in ("linear", "softmax"):
+            for length in (1024, 4096):
+                cache = 8704 * batch if attention == "linear" else 2176 * length * batch
+                for implementation in ("full", "cached"):
+                    cache_bytes = cache if implementation == "cached" else 0
+                    decode = 1000.0 if implementation == "cached" else 800.0
+                    rows.append(
+                        f"cuda,bf16,2.14.1+cu130,13.0,deadbee,RTX,generate,{attention},{implementation},"
+                        f"{length},{batch},64,2.5,{decode},1000000,{cache_bytes}"
+                    )
+    path.write_text("\n".join([header, *rows]) + "\n", encoding="utf-8")
+
+
+def test_inference_plots_from_benchmark_csv(tmp_path):
+    csv_path = tmp_path / "benchmark.csv"
+    _write_benchmark_csv(csv_path)
+    rows = load_benchmark_rows(csv_path)
+    assert len(rows) == 16 and rows[0]["length"] == 1024.0
+    cache_path = plot_inference_cache(rows, tmp_path / INFERENCE_CACHE_FIGURE)
+    decode_path = plot_inference_decode(rows, tmp_path / INFERENCE_DECODE_FIGURE)
+    for path in (cache_path, decode_path):
+        assert path.is_file() and path.stat().st_size > 0
+    assert cache_path.name == "inference_cache.png" and decode_path.name == "inference_decode.png"
+    # 默认 batch=4；显式指定不存在的 batch 要报错。
+    plot_inference_cache(rows, tmp_path / "b1.png", batch=1)
+    with pytest.raises(ValueError, match="not in benchmark csv"):
+        plot_inference_cache(rows, tmp_path / "bad.png", batch=3)
+    # CLI 入口：只画图，不训练。
+    experiment.main([
+        "--inference-csv", str(csv_path), "--inference-plot-dir", str(tmp_path / "figs"),
+        "--cache-batch", "4",
+    ])
+    assert (tmp_path / "figs" / INFERENCE_CACHE_FIGURE).is_file()
+    assert (tmp_path / "figs" / INFERENCE_DECODE_FIGURE).is_file()
