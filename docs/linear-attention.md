@@ -134,3 +134,14 @@ uv run --frozen --extra cu130 pytest -q -rs
 GPU 条件测试直接在 CUDA 上执行，覆盖 float32、float16、bfloat16，非因果与跨块因果计算、padding、autocast，以及对照 float64 稠密核的输出与梯度。支持这些 dtype 的设备应执行全部 6 项 CUDA 测试；若 CUDA 测试全部跳过，GPU 尚未验收，不能将 CPU 测试通过当作 GPU 验证。
 
 正式模型还需由模块 B 验证：统一 baseline/linear 接口、loss 中忽略 padding、位置编码、数据划分、checkpoint 与生成接口。这里的投影测试只证明注意力核可以接入可训练参数，未验证完整 TinyGPT 或正式训练收敛。
+
+### v4 复验记录（dxz，2026-12-07）
+
+v4 正式实验（锁 SM 2550 MHz / mem 8001 MHz，3 轮共 84 组）在同一 RTX 4060 上完成。环境与上文一致：Python 3.11.18、PyTorch 2.14.1+cu130、CUDA 13.0，依赖来自 `uv.lock`（`uv sync --frozen --extra cu130`），未改动锁文件。
+
+```powershell
+uv run --frozen --extra cu130 pytest -q -m cuda -rs
+uv run --frozen --extra cu130 pytest -q
+```
+
+结果：`pytest -q -m cuda -rs` 为 **10 passed**；全量 **150 passed**。CUDA 测试从模块 A 交付时的 6 项增至 10 项，新增 4 项覆盖 `LinearAttentionState` / `linear_attention_step` 的递推与缓存生成；全部在 GPU 上真实执行，无跳过。`src/attention.py` 自 lhl 交付的 `e52edcd` 后未再修改；递推接口的数值一致性与状态可加性由 `tests/test_attention.py` 覆盖，cached 与 full `generate` 逐 token 一致由 `tests/test_models.py` 的 `torch.equal` 断言覆盖。模块 A 在 v4 口径下复验通过。

@@ -2,8 +2,8 @@
 
 > 本文件记录正式对照实验完成后确认的两项改进，以及配套的多 seed 与汇总修复。
 > 每项任务标注责任人与验收闸门。状态以 `- [ ]` / `- [x]` 追踪，完成一项勾一项。
-> 当前状态：任务一（大语料）、任务三（多 seed）、任务四（smoke 过滤）、任务五（三方基线与长序列）已完成；任务 2a/2b 由 lhl 交付、dxz 验收。
-> 代码提交 `df6fbe3`（语料与断言）→ `c3e69a3`（自适应块数/batch + 推理作图）→ 本轮文档提交；`origin/main` 仍停在 `f4c80f2`，本地领先若干提交（尚未推送）。
+> **当前状态（2026-12-07）：模块 A/B/C 全部完成并在 v4 冻结（GPU 锁 SM 2550 MHz / mem 8001 MHz，3 轮 84 组，`docs/results/summary_v4.csv`）。本清单不再新增实验；任务 2a 由 lhl 交付 `e52edcd`、dxz 复验，2b 已集成；任务一/三/四/五均已做完，其中任务五的 v3 结果只保留作图与基准归档，结论以 v4 为准。**
+> 代码提交 `df6fbe3`（语料与断言）→ `c3e69a3`（自适应块数/batch + 推理作图）→ `2a55eab`（v3 三方与长序列）→ 本轮 v4 文档与代码收尾；`origin/main` 仍停在 `f4c80f2`，本地领先若干提交（尚未推送）。
 
 ## 决策依据
 
@@ -48,13 +48,13 @@ TODO：
 
 TODO：
 
-- [ ] 在 `src/attention.py` 新增 stateful 接口，不改动现有 `linear_attention` / `LinearAttention` 签名
-- [ ] 特征映射、eps 位置、归一化分母与现有 `_causal_attention` 严格一致，不引入新超参
-- [ ] 数值一致性：逐步 `step` 拼出的输出与 `linear_attention(..., causal=True)` 全序列输出逐元素一致（float32 `atol=1e-5`，bfloat16 沿用现有口径）
-- [ ] 状态可加性：分两段喂入与一次喂入结果一致
-- [ ] 现有 80 项 CPU 测试全部通过，无回归；新测试写入 `tests/test_attention.py`
+- [x] 在 `src/attention.py` 新增 stateful 接口，不改动现有 `linear_attention` / `LinearAttention` 签名（`e52edcd`）
+- [x] 特征映射、eps 位置、归一化分母与现有 `_causal_attention` 严格一致，不引入新超参
+- [x] 数值一致性：逐步 `step` 拼出的输出与 `linear_attention(..., causal=True)` 全序列输出逐元素一致（float32 `atol=1e-5`，bfloat16 沿用现有口径）
+- [x] 状态可加性：分两段喂入与一次喂入结果一致
+- [x] 现有 80 项 CPU 测试全部通过，无回归；新测试写入 `tests/test_attention.py`（v4 全量已增至 150 passed / 10 CUDA）
 - [x] 完成后报告接口签名、验证命令与通过数、精度口径，并给出 commit hash（`e52edcd`，由 lhl 交付）
-- [ ] 若需修改现有 `attention.py` 缺陷，先报告再动手；不得放宽原测试来让 `step` 通过
+- [x] 若需修改现有 `attention.py` 缺陷，先报告再动手；不得放宽原测试来让 `step` 通过（复查未发现需修改的缺陷）
 
 ### 任务 2b：generate 集成与推理对照
 
@@ -74,7 +74,9 @@ TODO：
 
 验收闸门：cached 与 full 生成逐 token 一致；推理对照曲线与数据文件齐全。
 
-## 任务五：三方基线与长序列（第三轮）
+## 任务五：三方基线与长序列（第三轮，v3；已由 v4 取代）
+
+> v3 的三方图与 `outputs/benchmark_v3.csv` 保留归档，但「交叉 4096–8192」「8192 首次反超」等结论已收回；v4 以锁频与同会话配对重跑，结果见 `summary_v4.csv`。
 
 **责任人**：dxz（模块 B/C）
 **涉及文件**：`src/data.py`、`src/experiment.py`、`experiment.py`、`tests/test_experiment.py`、`README.md`、`report-template.md`、`docs/results/`
@@ -155,11 +157,13 @@ TODO：
 
 两人文件所有权互斥，可并行开发。提交均在本地进行；由 dxz 统一推送到 `origin/main`，其他人不要执行 push。
 
-## 全量完成标准
+## 全量完成标准（v4 冻结后的实际状态）
 
-- `uv run --frozen --extra cu130 pytest -q` 全量通过，含 6 项 CUDA 测试真实执行
-- cached 与 full `generate` 输出一致（任务 2b 闸门）
-- 正式实验 `repeats == 1`（任务一闸门）
-- 24 组多 seed 实验完成，`summary_multiseed.csv` 含均值±标准差
-- `git diff --check` 通过，`git status --short` 为空
-- 所有提交只做本地 commit；push 前单独取得 dxz 明确授权
+- [x] `uv run --frozen --extra cu130 pytest -q` 全量通过：**150 passed**，含 10 项 CUDA 测试真实执行
+- [x] cached 与 full `generate` 输出一致（任务 2b 闸门，`tests/test_models.py` 的 `torch.equal` 断言）
+- [x] 正式实验 `repeats == 1`（任务一闸门）
+- [x] 多 seed 已被 v4 的「3 轮同 seed + 同会话配对」取代；`summary_multiseed.csv` 随 v2 归档删除
+- [x] v4 共 84 组：`docs/results/summary_v4.csv`（84 行）与 `summary_v4_ratios.csv`；三方图交叉点 4096、explicit 只画到 2048
+- [x] README 与 `report-template.md` 以 v4 为唯一标准重写，版本沿革与遥测/explicit 局限如实记录
+- [x] `git diff --check` 通过、`git status --short` 为空（提交后）
+- [x] 只做本地 commit；push 前单独取得 dxz 明确授权（当前未推送）

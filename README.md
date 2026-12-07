@@ -9,7 +9,7 @@
 ## 方向
 
 复现论文提出的 Transformer 组件：**Linear Attention（线性注意力）**。
-模块 A（线性注意力核心与数值单测，含缓存推理状态接口）、模块 B（模型集成与训练）、模块 C（三方基线对照 + 序列长度扩展到 16 384 + 缓存/解码推理对照）均已完成。正式实验使用 Tiny Shakespeare 语料，在 RTX 4060 上完成 18 组三方基线（T=128–4096）+ 4 组长序列（T=8192/16384，各复跑一次）；**linear 相对 SDPA 的端到端交叉点落在 4096–8192 之间：T=4096 两次跨过 1（均值 0.93）不构成稳定反超，8192 首次稳定反超到 1.34×、16384 拉大到 1.83×**。结果见[实验报告](report-template.md)与 [`docs/results/`](docs/results/)。
+模块 A（线性注意力核心与数值单测，含缓存推理状态接口）、模块 B（模型集成与训练）、模块 C（三方基线对照 + 序列长度扩展到 16 384 + 缓存/解码推理对照）均已完成，实验在 **v4 冻结终止**。v4 在 RTX 4060 上锁定 SM 2550 MHz / mem 8001 MHz，完整跑 3 轮配对（每轮 16 组 linear+SDPA、12 组 linear+explicit，共 84 组，同一会话内相邻运行）。**linear 相对 SDPA 在 T=4096 首次稳定反超（三轮 1.087/1.096/1.095，中位 1.095；插值交叉约 T≈2.7–2.9k），8192 为 1.35×、16384 为 1.87×**；对 explicit softmax，T≤2048 的同会话比值为 0.71/0.73/1.42/2.16/3.50。v4 的绝对吞吐比 v3 高约 20%，绝对值不可与 v3 混比。结果见[实验报告](report-template.md)与 [`docs/results/`](docs/results/)，交接见 [`docs/handover-module-d.md`](docs/handover-module-d.md)。
 
 ## 背景
 
@@ -73,9 +73,11 @@ linear-attention/
 ├── docs/
 │   ├── team-workflow.svg       # 实验流程与分工示意图
 │   ├── experiment-flow.svg     # 对照实验操作流程图
-│   ├── linear-attention.md    # 模块 A 方法、接口、验证与交接
-│   ├── optimization-backlog.md # 后续优化任务清单（TODO 与责任人）
-│   └── results/               # 正式实验的曲线图、summary.csv 与多 seed 统计
+│   ├── linear-attention.md    # 模块 A 方法、接口、验证与交接（含 v4 GPU 验收记录）
+│   ├── optimization-backlog.md # 后续优化任务清单（已完成/终止状态）
+│   ├── handover-module-d.md   # 模块 D（报告/文档）交接：数据位置、关键数字与待办
+│   └── results/               # v4 曲线图、summary_v4.csv / summary_v4_ratios.csv
+│                              # （inference_*.png 来自 outputs/benchmark_v3.csv）
 ├── src/
 │   ├── __init__.py
 │   ├── attention.py        # 线性注意力核心（模块 A）
@@ -108,6 +110,23 @@ uv run --frozen --extra cpu pytest -q
 uv run --frozen --extra cpu python train.py --help
 ```
 
+### GPU 锁频/解锁（v4 正式实验的前提）
+
+v3 的教训是未锁频时 GPU 热漂移会污染吞吐（见「版本沿革」）。v4 的 84 组结果全部在固定时钟下采集。**以下命令需要管理员 PowerShell**：
+
+```powershell
+# 实验前锁定：SM 2550 MHz、mem 8001 MHz（RTX 4060 Laptop 实测稳定值）
+nvidia-smi -lgc "2550,2550"
+nvidia-smi -lmc "8001,8001"
+nvidia-smi --query-gpu=clocks.sm,clocks.mem --format=csv   # 确认生效
+
+# 全部实验与作图结束后解锁，避免影响其他任务
+nvidia-smi -rgc
+nvidia-smi -rmc
+```
+
+锁定值在跑前用 `nvidia-smi --query-gpu` 验证，但**实验运行期间没有逐秒遥测**：`outputs/formal_v4_paired/gpu_telemetry.csv` 只捕获到 23:37–23:42 的空闲样本（SM 210 MHz、7–8 W，个别 8001 尖峰来自其他进程），不能证明运行中始终锁在 2550 MHz。该锁定由 v4 的绝对吞吐（比 v3 高约 20%，T=256–2048）和轮间重复性（T=1024–16384 的比值相对波动 ≤0.9%）间接支持。
+
 训练与对照实验（GPU 机器）：
 
 ```bash
@@ -117,55 +136,36 @@ uv run --frozen --extra cu130 python train.py --attention linear --max-length 25
 # 冒烟检查（几秒钟，用小语料）：请指定单独的输出目录；smoke 运行默认不进入汇总
 uv run --frozen --extra cu130 python experiment.py --smoke --max-batches 2 --epochs 2 --output-dir outputs/smoke
 
-# 正式对照实验（三方基线）：T = 128…4096，softmax 分别用 SDPA 与 explicit 后端
-# 每个后端一个输出目录；linear 会被同一矩阵跑两次（两次 loss 逐位相同，可作一致性检查）
-uv run --frozen --extra cu130 python experiment.py \
-  --output-dir outputs/formal_v3_sdpa --seed 42 --corpus data/formal_corpus.txt \
-  --lengths 128 256 512 1024 2048 4096 --epochs 20 --batch-size 16 --softmax-backend sdpa
-uv run --frozen --extra cu130 python experiment.py \
-  --output-dir outputs/formal_v3_explicit --seed 42 --corpus data/formal_corpus.txt \
-  --lengths 128 256 512 1024 2048 4096 --epochs 20 --batch-size 16 --softmax-backend explicit
+# v4 正式实验（3 轮完整配对；每轮两个会话：linear+SDPA 到 16384，linear+explicit 到 4096）
+for r in 1 2 3; do
+  uv run --frozen --extra cu130 python experiment.py     --output-dir outputs/formal_v4_paired/r${r}_sdpa --seed 42 --corpus data/formal_corpus.txt     --lengths 128 256 512 1024 2048 4096 8192 16384     --epochs 20 --batch-size 16 --softmax-backend sdpa
+  uv run --frozen --extra cu130 python experiment.py     --output-dir outputs/formal_v4_paired/r${r}_explicit --seed 42 --corpus data/formal_corpus.txt     --lengths 128 256 512 1024 2048 4096     --epochs 20 --batch-size 16 --softmax-backend explicit
+done
 
-# 长序列（只做 linear 与 SDPA）：训练块数与 batch 按 repeats==1 / 16 384 token 每步自适应
-uv run --frozen --extra cu130 python experiment.py \
-  --output-dir outputs/formal_v3_sdpa --seed 42 --corpus data/formal_corpus.txt \
-  --lengths 8192 16384 --epochs 20 --batch-size 16 --softmax-backend sdpa
-# 复跑一次评估热漂移（写入独立目录，避免覆盖主结果）
-uv run --frozen --extra cu130 python experiment.py \
-  --output-dir outputs/formal_v3_long_r2 --seed 42 --corpus data/formal_corpus.txt \
-  --lengths 8192 16384 --epochs 20 --batch-size 16 --softmax-backend sdpa
+# 三方吞吐图（linear 只取 SDPA 会话；explicit 只画到 T=2048，之后按 O(T²) 预测）
+uv run --frozen --extra cu130 python experiment.py   --three-way-dirs outputs/formal_v4_paired/r1_sdpa outputs/formal_v4_paired/r1_explicit     outputs/formal_v4_paired/r2_sdpa outputs/formal_v4_paired/r2_explicit     outputs/formal_v4_paired/r3_sdpa outputs/formal_v4_paired/r3_explicit   --three-way-figure docs/results/three_way_throughput.png --three-way-explicit-max 2048
 
-# 三方吞吐图：标注交叉点；explicit 超出实测范围的部分用虚线 O(T²) 预测
-uv run --frozen --extra cu130 python experiment.py \
-  --three-way-dirs outputs/formal_v3_sdpa outputs/formal_v3_explicit \
-  --three-way-figure docs/results/three_way_throughput.png
+# 只根据已有结果重画某一轮的曲线（smoke 运行默认被排除；docs/results 的曲线来自 r1_sdpa）
+uv run --frozen --extra cu130 python experiment.py --plot-only --output-dir outputs/formal_v4_paired/r1_sdpa
 
-# 只根据已有结果重画曲线（smoke 运行默认被排除）
-uv run --frozen --extra cu130 python experiment.py --plot-only --output-dir outputs/formal_v3_sdpa
-
-# 训练核与缓存推理基准（合成 token，单独隔离注意力核的开销）
-uv run --frozen --extra cu130 python benchmark.py --device cuda \
-  --lengths 1024 2048 4096 --decode-batches 1 4 8 --new-tokens 64 \
-  --batch-size 8 --output outputs/benchmark_v3.csv
-
-# 推理两张图：缓存字节 vs T、解码吞吐 vs T
-uv run --frozen --extra cu130 python experiment.py \
-  --inference-csv outputs/benchmark_v3.csv --inference-plot-dir docs/results --cache-batch 4
+# 训练核与缓存推理基准（v3 产物，v4 未重跑；推理两张图直接由它生成）
+uv run --frozen --extra cu130 python benchmark.py --device cuda   --lengths 1024 2048 4096 --decode-batches 1 4 8 --new-tokens 64   --batch-size 8 --output outputs/benchmark_v3.csv
+uv run --frozen --extra cu130 python experiment.py   --inference-csv outputs/benchmark_v3.csv --inference-plot-dir docs/results --cache-batch 4
 ```
 
 ### RTX 4060 模型优化验收
 
 ```powershell
-uv run --frozen --extra cu130 pytest -q
-uv run --frozen --extra cu130 python benchmark.py --device cuda --output outputs/benchmark.csv
-uv run --frozen --extra cu130 python experiment.py --device cuda --corpus data/formal_corpus.txt --output-dir outputs/optimized
+uv run --frozen --extra cu130 pytest -q                 # 150 passed（10 项 CUDA 真实执行）
+uv run --frozen --extra cu130 pytest -q -m cuda -rs     # 10 passed
+uv run --frozen --extra cu130 python experiment.py --plot-only --output-dir outputs/formal_v4_paired/r1_sdpa
 ```
 
 正式实验的 `--corpus` 使用实际语料路径。基准使用合成 token，记录原线性核（块长 64）、新版线性核（块长 16、32、64）和 SDPA 的训练吞吐、GPU 前后向耗时及峰值显存。推理用同一模型权重比较全前缀和缓存，报告首 token 延迟、后续解码吞吐、峰值显存与注意力缓存字节数。
 
 训练默认启用块长 32 的线性核和 SDPA softmax，CUDA 自动选择 BF16 混合精度并启用 fused AdamW。可用 `--precision fp32` 对比全精度，用 `--linear-kernel prefix --chunk-size 64` 和 `--softmax-backend explicit` 选择历史注意力实现。正常生成默认启用缓存，调用 `generate(..., use_cache=False)` 可对照全前缀。
 
-`fcff8ae` 及更早的 GPU 结果基于 40 句小语料，已作废。当前结果来自 `c3e69a3`：三方基线（linear / softmax-SDPA / softmax-explicit）× 6 个序列长度（128–4096）共 18 组，另在 8192/16384 上补测 linear 与 SDPA 两组（每个长度各跑两次以评估热漂移）。`142` 项测试中新增 4 项三方图测试合计 `146 passed`，其中 10 项 CUDA 测试真实执行。曲线图与 CSV 见 [`docs/results/`](docs/results/)，原始输出目录为 `outputs/formal_v3_sdpa`、`outputs/formal_v3_explicit`、`outputs/formal_v3_long_r2`（已被 gitignore）。
+**当前有效结果**：`2a55eab` 上的 v4 三轮 84 组（锁频、同会话配对）。`fcff8ae`（v1）、`df6fbe3`/`f4c80f2`（v2）、`c3e69a3`/`2a55eab`（v3）的旧数值只用于版本沿革，不进入任何结论。`uv run --frozen --extra cu130 pytest -q` 为 **150 passed**，其中 10 项 CUDA 测试真实执行；`pytest -q -m cuda -rs` 为 10 passed。曲线图与 CSV 见 [`docs/results/`](docs/results/)，原始输出目录 `outputs/formal_v4_paired/r{1,2,3}_{sdpa,explicit}`（被 gitignore）。
 
 ## 实验计划
 
@@ -178,16 +178,17 @@ uv run --frozen --extra cu130 python experiment.py --device cuda --corpus data/f
 3. baseline 与 linear 模型的可运行版本。（已完成）
 4. 单变量对照实验：序列长度、注意力类型，必要时加入特征映射变体。（序列长度 × 注意力类型已完成；特征映射变体未做）
 5. 指标统计（吞吐、显存、损失/准确率）与曲线可视化。（已完成）
-6. 实验报告整理与结果复核。（结果已填入 `report-template.md`，待组内复核）
+6. 实验报告整理与结果复核。（v4 数据冻结；报告/文档（模块 D）已交接给 lhl，见 `docs/handover-module-d.md`）
 
 ### 实验配置（实验开始前已锁定）
 
 | 配置项 | 取值 |
 | --- | --- |
 | 设备 | 本机 NVIDIA GeForce RTX 4060 Laptop GPU（8GB），正式对照实验统一在此设备完成 |
-| 随机种子 | 42（同一 T 下三组基线用同一 seed；8192/16384 各复跑一次以评估热漂移） |
+| GPU 时钟 | v4 锁定 SM 2550 MHz / mem 8001 MHz（`nvidia-smi -lgc/-lmc`），跑前验证、实验后解锁；v1–v3 未锁频 |
+| 随机种子 | 42（同一 T 下三组基线用同一 seed）；v4 每轮完整重跑 3 次（r1/r2/r3）以评估轮间漂移 |
 | 超参数 | `d_model=64`、`num_heads=4`、`num_layers=2`、`d_ff=128`、`dropout=0.1`、`lr=3e-3`、`batch_size=16`、`epochs=20`（沿用 lab8 默认值；长序列的 batch 按 `min(16, 16384 // T)` 自适应） |
-| 序列长度 | `T ∈ {128, 256, 512, 1024, 2048, 4096}`（三组全做）；`T ∈ {8192, 16384}`（只做 linear 与 SDPA，原因见结果章节） |
+| 序列长度 | `T ∈ {128, 256, 512, 1024, 2048, 4096}`（linear、SDPA、explicit 全做，v4 的 explicit T=4096 不采用）；`T ∈ {8192, 16384}`（只做 linear 与 SDPA，原因见结果章节） |
 | 评价指标 | loss、训练吞吐（tokens/s）、峰值显存、缓存字节与解码吞吐；按序列长度画对比曲线并在图中标注交叉点 |
 | 语料 | Tiny Shakespeare（`data/formal_corpus.txt`，40 000 行），word-level 分词，词表 11 473 |
 
@@ -207,30 +208,29 @@ uv run --frozen --extra cu130 python experiment.py --device cuda --corpus data/f
 
 > **数据划分（实现在 `src/data.py`）**：先做句子级划分、再做 repeat：用 `torch.Generator().manual_seed(seed)` 生成确定性随机排列，按 80/20 划为 26 222 句训练 / 6 555 句验证；两个划分各自切成长度 T 的块，块内无 padding。划分发生在 repeat 之前，验证句子不会进入训练块。**正式运行强制 `repeats == 1`**（`require_unique_blocks=True`），语料不足以填满块数时**只减少块数、不重复文本**：T ≤ 2048 为训练 128 块 / 验证 16 块，T=4096 为 64/16，T=8192 为 32/8，T=16384 为 16/4（训练流 262 327 token 的容量上限）；连一个块都填不满时直接报错。batch 同理自适应：`min(16, 16384 // T)`，即 1024→16、2048→8、4096→4、8192→2、16384→1，因此每一步的 token 数恒定在 16 384。词表在全部句子上构建（视为固定分词器）。
 
-### 正式对照实验结果（2026-12-07，RTX 4060 Laptop 8GB，torch 2.14.1+cu130 / CUDA 13.0，`c3e69a3`，未使用 `--max-batches`）
+### 正式对照实验结果（v4，2026-12-07，RTX 4060 Laptop 8GB，torch 2.14.1+cu130 / CUDA 13.0，`2a55eab`）
 
-每组 20 epoch；吞吐取去掉第 1 个 epoch 的稳态值。**同一 T 下的比值一律用同一目录、相邻运行的两组数字相除**（不跨会话混算）。逐组明细见 [`docs/results/summary.csv`](docs/results/summary.csv)（SDPA 目录 16 行）、[`docs/results/summary_explicit.csv`](docs/results/summary_explicit.csv)（explicit 12 行）、[`docs/results/summary_long_r2.csv`](docs/results/summary_long_r2.csv)（长序列复跑 4 行），三份合计 32 组；曲线见 [`docs/results/comparison_curves.png`](docs/results/comparison_curves.png) 与 [`docs/results/three_way_throughput.png`](docs/results/three_way_throughput.png)（后者标注交叉点，T ≥ 8192 的点取主运行并在图注并列披露重复测量，explicit 超出实测范围的部分为虚线预测）。
+v4 是当前唯一有效的正式结果：SM 锁 2550 MHz、mem 锁 8001 MHz，完整跑 3 轮（r1/r2/r3），每轮两个会话——`*_sdpa`（linear + softmax SDPA，T=128–16384，16 组）与 `*_explicit`（linear + softmax explicit，T=128–4096，12 组），共 **84 组**；每组 20 epoch，未使用 `--max-batches`。吞吐取去掉第 1 个 epoch 的稳态值；**比值一律用同一会话、同一 T 的相邻运行相除**，表中数值为三轮中位数。逐组明细见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv)（84 行），比值见 [`docs/results/summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)；曲线见 [`docs/results/comparison_curves.png`](docs/results/comparison_curves.png)（来自 r1_sdpa）与 [`docs/results/three_way_throughput.png`](docs/results/three_way_throughput.png)（6 个 v4 目录，`--three-way-explicit-max 2048`：explicit 只画到 2048，之后为虚线 O(T²) 预测）。
 
-| T | batch（块数 tr/val） | softmax SDPA | softmax explicit | linear（两次运行） | linear/SDPA | linear/explicit |
+| T | batch（块数 tr/val） | softmax SDPA | softmax explicit | linear | linear/SDPA（三轮） | linear/explicit |
 | --- | --- | --- | --- | --- | --- | --- |
-| 128 | 16（128/16） | 228 068 | 209 785 | 140 481 / 145 351 | 0.63 | 0.67 |
-| 256 | 16（128/16） | 286 787 | 248 206 | 200 659 / 210 588 | 0.72 | 0.81 |
-| 512 | 16（128/16） | 312 487 | 184 907 | 252 411 / 254 736 | 0.81 | **1.37** |
-| 1024 | 16（128/16） | 316 108 | 128 936 | 273 709 / 274 685 | 0.87 | **2.12** |
-| 2048 | 8（128/16） | 293 630 | 81 791 | 274 000 / 280 643 | 0.94 | **3.43** |
-| 4096 | 4（64/16） | 259 697 | 29 280 | 204 110 / 276 372 | **0.79–1.06（均值 0.93）** | **6.97** |
-| 8192 | 2（32/8） | 230 262 / 230 178 | 未测（见下） | 307 536 / 308 200 | **1.34** | — |
-| 16384 | 1（16/4） | 167 640 / 162 763 | 未测（见下） | 306 189 / 282 375 | **1.78** | — |
+| 128 | 16（128/16） | 299 014 | 279 896 | 193 735 | 0.650（0.634–0.664） | 0.71 |
+| 256 | 16（128/16） | 342 485 | 293 321 | 221 776 | 0.647（0.639–0.666） | 0.73 |
+| 512 | 16（128/16） | 373 936 | 217 131 | 308 059 | 0.824（0.823–0.827） | **1.42** |
+| 1024 | 16（128/16） | 378 330 | 152 541 | 330 449 | 0.874（0.873–0.874） | **2.16** |
+| 2048 | 8（128/16） | 351 875 | 94 265 | 330 181 | 0.938（0.938–0.939） | **3.50** |
+| 4096 | 4（64/16） | 300 385 | 不采用（见下） | 329 031 | **1.095（1.087–1.096）** | — |
+| 8192 | 2（32/8） | 243 108 | 未测（见下） | 328 569 | **1.351（1.351–1.352）** | — |
+| 16384 | 1（16/4） | 174 967 | 未测（见下） | 326 795 | **1.868（1.865–1.868）** | — |
 
-（单位 tokens/s。linear 每行有两次独立运行：`formal_v3_sdpa` 与 `formal_v3_explicit` 各一次（T ≥ 8192 为 `formal_v3_long_r2`），数值轨迹逐位相同、差异只来自 GPU 热状态；**比值一律按两次运行的均值计算**，三方图同样取均值 + min–max 误差棒。T=4096 的两次分别为 204 110（紧跟 182 s、6.1 GiB 的 explicit 之后，降频态）与 276 372（冷态），所以该格写成区间。）
+（单位 tokens/s，三轮中位数。linear 只取 `*_sdpa` 会话，与 SDPA 同会话、同热态配对；`*_explicit` 会话里的 linear 只用于 explicit 比值，不进入 linear/SDPA 比较。linear/explicit 是同一 explicit 会话内的比值。explicit T=128/256 的 r1 首次运行偏低（226 031、282 383），中位数改用 r2/r3；T=4096 的 explicit 在锁频下异常，整列不采用。三轮全部原始数值见 CSV。）
 
-**交叉点（本轮的结论）**
+**交叉点（v4 的唯一口径）**
 
-- 对 **softmax-SDPA**：T ≤ 2048 稳定落后（0.63–0.94）；**T=4096 两次跨过 1（0.79 / 1.06，均值 0.93），不构成稳定反超**；**T=8192 首次稳定反超（1.34，两次 1.336/1.339）**；T=16384 拉大到 **1.78（1.73/1.83）**。即端到端交叉点落在 **4096–8192 之间**，之前用单次冷态值宣称的「4096 首次越线」收回。
-- 对 **softmax-explicit**（论文口径的 $O(T^2)$ 物化注意力）：**T=512 就已反超（1.37）**，T=1024 为 2.12，T=2048 为 3.43，T=4096 为 6.97（均取 explicit 目录内的同会话配对值）。
-- 稳定性：8192 两次比值 1.3356 / 1.3390（差 0.25%），16384 两次 1.8265 / 1.7349（差 5.0%，第二次更热、更慢）。**只有 8192/16384 两档的比值在两次运行中都 >1.3**，这是「稳定反超」的依据；4096 的两次分散在 1 的两侧。
+- 对 **softmax-SDPA**：T ≤ 2048 稳定落后（0.647–0.938）；**T=4096 三轮全部 >1（1.087 / 1.096 / 1.095，中位 1.095），是首次稳定反超**；在 2048（0.938）与 4096（1.095）之间插值，交叉点约在 **T≈2.7–2.9k**。8192 为 **1.351（1.351–1.352）**，16384 为 **1.868（1.865–1.868）**。
+- 对 **softmax-explicit**（论文口径的 $O(T^2)$ 物化注意力）：**T=512 就已反超（1.42）**，T=1024 为 2.16，T=2048 为 3.50（同会话配对）。T=4096 的 explicit 不采用（原因见下），三方图在 2048 之后按 $O(T^2)$ 外推，仅作趋势示意。
 
-**为什么 8192/16384 不测 explicit**：explicit 显式物化 $T\times T$ 分数矩阵。实测（同一硬件、同一模型）：T=8192、batch=2 时峰值 **11 592.9 MiB**（已溢出到系统内存，8.84 s/步，约为正常步时的 20 倍）；T=16384、batch=1 时**直接 OOM**（申请 4 GiB 失败）。降到 batch=1 在 8192 虽可跑（5 810.5 MiB），但会破坏「同一 T 下三组同 batch」的控制变量，因此不测。图中 explicit 在 4096 之后按 $O(T^2)$ 外推（29 279.8 ÷ 4 = 7 320 @8192、÷16 = 1 830 @16384），用虚线空心标记，仅作趋势示意，不参与任何结论数值。
+**与 v3 的绝对值和口径**：v4 的绝对吞吐整体高于 v3——SDPA 在 T=256–2048 高 19–20%，T=4096 高 16%，8192 高 5.6%，16384 高 5.9%（T=128 因 v3 该点偏低而高 31%）。这来自 SM 锁 2550 MHz，**绝对值不可与 v3 混比**，只能在同一 v4 会话内做比值。v3 的 0.925（T=4096）、「交叉 4096–8192」「8192 首次反超」全部收回。
 
 **显存**
 
@@ -239,26 +239,35 @@ uv run --frozen --extra cu130 python experiment.py --device cuda --corpus data/f
 | 1024 | 2 249.3 | 3 016.9 | 2 341.2 |
 | 2048 | 2 251.1 | 3 793.8 | 2 343.0 |
 | 4096 | 2 253.1 | **6 102.4** | 2 345.0 |
-| 8192 | 2 256.2 | — | 2 348.7 |
-| 16384 | 2 264.8 | — | 2 356.7 |
+| 8192 | 2 257.5 | — | 2 350.1 |
+| 16384 | 2 264.1 | — | 2 357.1 |
 
-（峰值 MiB。）T ≥ 1024 后 SDPA 与 linear 的峰值都与 T 基本无关（词表 11 473 维的输出投影与优化器状态主导，batch 又随 T 自适应使每步 token 数恒定），linear 稳定比 SDPA 高 3.6%–4.2%；explicit 则随 T 平方增长，T=4096 时已是 linear 的 2.6 倍。
+（峰值 MiB，v4 三轮一致，与 v3 相同；linear 列取 `*_sdpa` 会话。）T ≥ 1024 后 SDPA 与 linear 的峰值都与 T 基本无关（11 473 维输出投影与优化器状态主导，batch 随 T 自适应使每步 token 数恒定），linear 稳定比 SDPA 高约 4%；explicit 随 T 平方增长，T=4096 时 6 102.4 MiB，已是 linear 的 2.6 倍。
 
-**质量**（最佳验证 loss，单次 seed=42）
+**质量**（最佳验证 loss，三轮）
 
 | T | softmax SDPA | softmax explicit | linear |
 | --- | --- | --- | --- |
-| 1024 | 4.5557 | 4.5540 | 4.5431 |
-| 2048 | 4.5460 | 4.5453 | 4.5258 |
-| 4096 | 4.5944 | 4.5951 | 4.5994 |
-| 8192 | 4.6851 | — | 4.7034 |
-| 16384 | 4.8474 | — | 4.8339 |
+| 1024 | 4.5539 | 4.5540 | 4.5431 |
+| 2048 | 4.5501 | 4.5453 | 4.5258 |
+| 4096 | 4.5985 | 4.5951 | 4.5994 |
+| 8192 | 4.6854 | — | 4.7034 |
+| 16384 | 4.8466 | — | 4.8339 |
 
-三组差异 ≤0.02（≈0.4%），没有观察到线性注意力的质量损失或收益；T ≥ 4096 后 loss 回升是每个 epoch 的块数减少（32/16 块）与 20 步内样本更少所致，不影响同 T 的配对比较。
+三组差异很小：T ≥ 1024 的绝对差 ≤0.025（相对 ≤0.6%），T=256/512 最大约 0.06（≈1.2–1.3%），没有观察到一致的质量损失或收益。T ≥ 4096 后 loss 回升是每个 epoch 的块数减少（64/32/16 块）与样本更少所致，不影响同 T 的配对比较。linear 在每个 T 的所有运行中 `best_val_loss` **逐位相同**（T≤4096 为 6 次，8192/16384 为 3 次）；explicit 三轮逐位相同；SDPA 因 memory-efficient 反向在 CUDA 上非确定性，三轮相对差最大 **0.11%**（远低于 0.4% 容差）。
 
-### 训练核基准（合成 token，词表 211，隔离注意力核；`benchmark_v3.csv`）
+**可复现性与 GPU 遥测**：linear 的 loss 轨迹三轮逐位相同，SDPA 的差异只来自非确定性反向（`metrics.json` 的 `deterministic: true` 只是「已请求确定性算法」的配置标记，`warn_only=True`，不代表逐位可复现）。吞吐的轮间重复性（比值相对波动）：T=1024/2048/4096 分别为 0.05%/0.15%/0.83%，T=8192/16384 为 0.02%/0.15%，T=512 为 0.53%；T=128/256 约 4–5%（短序列固定开销占比大）。**实验运行期间没有 GPU 遥测**：`outputs/formal_v4_paired/gpu_telemetry.csv` 只有 23:37–23:42 的空闲样本（SM 210 MHz、7–8 W），不能逐秒证明 2550 MHz；锁定值在跑前验证，并由 +20% 绝对吞吐和上述轮间重复性间接支持（详见运行命令的「GPU 锁频/解锁」）。
 
-正式实验里 11 473 维输出投影主导了耗时与显存，注意力核的差异被掩盖；基准用 211 词表的合成 token 单独测核（batch=8，BF16，10 步取中位数，两次独立基准 × chunk 16/32/64）：
+**两个数据质量问题（如实披露）**
+
+1. **explicit r1 的 T=128/256 首次运行偏低**：r1 为 226 031 / 282 383，r2/r3 为 279 896/280 278 与 296 695/293 321。中位数因此只用 r2/r3，CSV 中保留全部三轮原始值。
+2. **explicit T=4096 在锁频下异常**：三轮为 11 174.8 / 11 013.6 / 10 892.5 tok/s（几乎平坦），而解锁诊断（同一配置，单次）为 38 561 tok/s。该点与其他档的温度趋势不一致，**不采用**：不进入 explicit 序列、不进入任何比值，三方图只画到 T=2048，4096 之后按 $O(T^2)$ 预测。解锁诊断的原始输出已随 `outputs/` 清理，数值记录于此。
+
+**为什么 T ≥ 8192 不测 explicit**：explicit 显式物化 $T\times T$ 分数矩阵。v3 实测（同一硬件、同一模型）：T=8192、batch=2 峰值 **11 592.9 MiB**（溢出到系统内存，8.84 s/步，约为正常步时的 20 倍）；T=16384、batch=1 **直接 OOM**（申请 4 GiB 失败）。降到 batch=1 在 8192 虽可跑（5 810.5 MiB），但会破坏「同一 T 下三组同 batch」的控制变量，因此不测。该结论是显存容量结论，v4 未重测。
+
+### 训练核基准与缓存/解码（v3 归档，`benchmark_v3.csv`）
+
+`benchmark_v3.csv` 是 v3 期间用合成 token（词表 211，batch=8，BF16，10 步取中位数）采集的**核级**与推理基准，v4 没有重跑。它隔离了注意力核的开销，只作方向性参考，**不与 v4 端到端数值混比**；`docs/results/inference_cache.png` 与 `inference_decode.png` 均由该 CSV 生成。核级区间同时纳入 v3 早前一次独立基准（其原始 CSV 已随 v3 清理，区间为当时记录）；`benchmark_v3.csv` 保存最后一轮的逐点值。
 
 | T | linear/SDPA 区间（6 次测量） | 判定 |
 | --- | --- | --- |
@@ -266,37 +275,36 @@ uv run --frozen --extra cu130 python experiment.py --device cuda --corpus data/f
 | 2048 | 0.66–0.92 | 全部 <1 |
 | 4096 | **1.27–1.54** | **6/6 全部 >1** |
 
-即**核级**交叉点被两次基准、三种 chunk 一致夹在 2048 与 4096 之间；端到端由于输出投影占主导，交叉被压缩到 4096–8192 之间，直到 8192/16384 才稳定拉开（1.34/1.83）。两者方向一致，间隔可解释：核级是 211 词表、batch=8（32 768 token/步），端到端是 11 473 词表、batch 自适应（16 384 token/步），属方向性证据、非同条件对照。
+核级交叉点被两次基准、三种 chunk 一致夹在 2048 与 4096 之间，与 v4 端到端交叉（≈2.7–2.9k）方向一致。端到端因 11 473 维输出投影主导，交叉点被推后，且 v4 的 T=4096 只用 64 个训练块（每步 token 数恒定 16 384）。
 
-### 缓存与解码（`benchmark_v3.csv`，生成长度 64，贪心解码）
+**注意力缓存字节（确定性量，两次基准逐位相同，batch=4）**
 
-**注意力缓存字节（确定性量，两次基准逐位相同）**
-
-| T | linear（batch=4） | softmax（batch=4） | 比值 |
+| T | linear | softmax | 比值 |
 | --- | --- | --- | --- |
 | 1024 | 34 816 | 2 226 176 | 63.94× |
 | 2048 | 34 816 | 4 323 328 | 124.18× |
 | 4096 | 34 816 | 8 517 632 | **244.65×** |
 
-linear 的状态缓存与 T 完全无关（只随 batch 线性增长：8 704 B/请求），softmax 的 KV cache 为 `2048×(T+63)` 字节、随 T 线性增长；T=4096 时相差 **244.65 倍**（batch=8 同为 244.65×）。见 [`docs/results/inference_cache.png`](docs/results/inference_cache.png)。
+linear 的状态缓存与 T 完全无关（只随 batch 线性增长，8 704 B/请求），softmax 的 KV cache 为 `2048×(T+63)` 字节、随 T 线性增长；T=4096 时相差 244.65 倍。
 
-**解码吞吐（单次测量，仅取量级）**
+**解码吞吐（单次测量，仅取量级，batch=4）**
 
-| T | batch | linear cached | linear full | softmax cached | softmax full |
-| --- | --- | --- | --- | --- | --- |
-| 1024 | 4 | 1 437 | 964 | 2 144 | 2 202 |
-| 2048 | 4 | 1 227 | 963 | 1 625 | 865 |
-| 4096 | 4 | 1 263 | 749 | 1 599 | 236 |
+| T | linear cached | linear full | softmax cached | softmax full |
+| --- | --- | --- | --- | --- |
+| 1024 | 1 437 | 964 | 2 144 | 2 202 |
+| 2048 | 1 227 | 963 | 1 625 | 865 |
+| 4096 | 1 263 | 749 | 1 599 | 236 |
 
-（tokens/s，见 [`docs/results/inference_decode.png`](docs/results/inference_decode.png)。）如实说明三点：
+三点如实说明：(1) **linear cached 在本配置下没有超过 softmax cached**（比值 0.67–0.79），因为模型极小（`d_model=64`、2 层），linear 每步是多层小 kernel 的逐层状态更新，而 q_len=1 的 softmax 走融合 SDPA，解码完全 launch-bound；(2) linear 的缓存收益应表述为**相对全量前缀重算**，cached/full 在 T≥1024 稳定为 1.2–4.5×，T=4096、batch=4 时 linear cached（1 263）是 softmax full（236）的 5.35 倍，batch=8 为 7.63 倍；(3) 解码吞吐 run-to-run 偏差大（36 个生成点，中位 9.4%、最大 81%），只有缓存字节确定；T=1024、batch=4 的 softmax cached（2 144）甚至略慢于 full（2 202），「缓存必然更快」在短序列不成立。
 
-1. **linear cached 在本配置下没有超过 softmax cached**（T=1024/2048/4096 分别为 1 437 vs 2 144、1 227 vs 1 625、1 263 vs 1 599，比值 0.67–0.79）。原因是模型极小（`d_model=64`、2 层）：linear 每步要跑多层小 kernel 的逐层状态更新，而 q_len=1 的 softmax 走融合 SDPA，解码完全 launch-bound。
-2. linear 的缓存收益应表述为**相对全量前缀重算**：cached/full 在 T≥1024 稳定为 1.2–4.5×（两轮同向，逐点见 `benchmark_v3.csv`）；T=4096、batch=4 时 linear cached（1 263）是 softmax full（236）的 **5.35 倍**，batch=8 为 7.63 倍。
-3. 解码吞吐的 run-to-run 偏差很大（36 个生成点，中位 9.4%、最大 81%），只有缓存字节是确定的；T=1024、batch=4 的 softmax cached（2 144）甚至略慢于 full（2 202），因此「缓存必然更快」在短序列不成立。
+### 版本沿革（哪一版是有效结果）
 
-**可复现性**：linear 组三次运行（sdpa 目录 20:23、explicit 目录 20:56、独立复现）的 loss 轨迹**逐位相同**；softmax-SDPA 组同 seed 复跑 `best_val_loss` 相差 2.8e-3（8192）与 4.3e-3（16384），因为 SDPA 的 memory-efficient 反向在 CUDA 上非确定性（PyTorch 运行时告警）。`metrics.json` 的 `deterministic: true` 只是「已请求确定性算法」的配置标记（`warn_only=True`），不代表逐位可复现——**逐位复现只主张 linear 组**。
-
-> 上一轮的 3-seed 结果（`docs/results/summary_multiseed.csv`，T ≤ 1024、softmax 只用 SDPA）保留作归档，其均值±标准差不再作为主结论；本轮改为「三方基线 + 长序列」的一次配对测量，噪声评估改用同一配置复跑（8192 两次差 0.25%、16384 差 5.0%）。
+| 版本 | 范围与提交 | 问题 | 状态 |
+| --- | --- | --- | --- |
+| v1 | 40 句小语料，`fcff8ae` 及更早 | 验证集是重复串记忆，严重过拟合 | 弃置 |
+| v2 | Tiny Shakespeare + 3 seed × 8 组（T≤1024），`df6fbe3`/`f4c80f2` | 只到 T≤1024，无 explicit/长序列；用 seed 噪声代替热噪声 | 归档 |
+| v3 | 三方基线 + 8192/16384，`c3e69a3`/`2a55eab` | 未锁频、跨会话平均；T=4096 两次差约 30%（204 110 热态 / 276 372 冷态），0.925 是热态 linear ÷ 冷态 SDPA 的跨状态伪影 | 结论收回，仅作图/基准归档 |
+| **v4** | **锁 SM 2550 / mem 8001，3 轮全量、同会话配对，`2a55eab`** | 无（遥测缺失与 explicit 4096 异常已披露） | **唯一标准** |
 
 ## 参考资料
 
@@ -306,19 +314,19 @@ linear 的状态缓存与 T 完全无关（只随 batch 线性增长：8 704 B/�
 
 ## 组员与分工
 
-组员：lhl、dxz（共 2 人）。分工依据《实验方案.md》的四类模块（核心实现 / 集成训练 / 实验分析 / 文档仓库）与硬件条件：正式对照实验在 dxz 的 RTX 4060（8GB）上完成，lhl 负责实现、单测、CPU smoke 与文档复核。lhl 已接受以下分工，并按当前约定直接在 main 开发。
+组员：lhl、dxz（共 2 人）。分工依据《实验方案.md》的四类模块（核心实现 / 集成训练 / 实验分析 / 文档仓库）与硬件条件：正式对照实验在 dxz 的 RTX 4060（8GB）上完成，lhl 负责实现、单测、CPU smoke 与文档复核。**模块 A/B/C 均已完成；实验 B/C 在 v4 冻结终止（不再重跑），模块 D（报告/文档）已交接给 lhl。**
 
 ![实验流程与分工示意图](docs/team-workflow.svg)
 
-| 组员 | 主责模块 | 具体职责 | 环境 |
+| 组员 | 主责模块 | 具体职责 | 当前状态 |
 | --- | --- | --- | --- |
-| lhl | 模块 A：核心实现 + 数值单测；模块 D：文档与报告 | 论文精读与公式整理；`src/attention.py` 线性注意力（非因果 + 因果 + padding 掩码）实现；数值一致性单元测试；README / 实验报告撰写与引用整理 | CPU（无独显），负责 CPU smoke |
-| dxz | 模块 B：集成训练 + checkpoint；模块 C：对照实验 + 可视化 | `src/models.py` / `src/data.py` / `src/training.py` 集成与训练脚本；baseline 与 linear 模型统一接口；序列长度对照、计时/显存统计、曲线与样例输出；正式 GPU 实验执行 | RTX 4060（8GB），正式对照实验机器 |
+| lhl | 模块 A：核心实现 + 数值单测；模块 D：文档与报告 | 论文精读与公式整理；`src/attention.py` 线性注意力（非因果 + 因果 + padding 掩码）与缓存状态接口；数值一致性单元测试；最终报告、参考文献、图注核对与课程提交 | A 已完成（含 v4 GPU 验收记录）；D 进行中（2026-12-07 接收 v4 交接） |
+| dxz | 模块 B：集成训练 + checkpoint；模块 C：对照实验 + 可视化 | `src/models.py` / `src/data.py` / `src/training.py` 集成与训练脚本；baseline 与 linear 模型统一接口；序列长度对照、计时/显存统计、曲线与样例输出；v4 锁频实验执行与数据冻结 | B、C 已完成并在 v4 终止；不再重跑实验 |
 
 **协作规则**
 
 - 直接在 main 分支开发，以小步提交同步；提交前运行对应测试并确认没有混入敏感信息。
-- lhl 先完成模块 A（核心实现与数值单测），完成后同步进展，再推进模块 D；模块 B、C 由 dxz 主责。
+- 模块 A 与 B/C 已按此顺序完成；当前由 lhl 推进模块 D（最终报告与课程提交），dxz 不再改动实验数据。
 - 交叉复核：lhl 的注意力实现由 dxz 复核数值与因果正确性；dxz 的训练/实验代码由 lhl 复核接口与可复现性。
 - 用 issue 记录待办、风险与实验决策，避免结论只存在于私聊。
 - 所有对比实验保持同一设备（dxz 的 RTX 4060）、同一 seed、同一数据划分，避免跨设备数据混用。
