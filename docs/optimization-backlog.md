@@ -2,8 +2,8 @@
 
 > 本文件记录正式对照实验完成后确认的两项改进，以及配套的多 seed 与汇总修复。
 > 每项任务标注责任人与验收闸门。状态以 `- [ ]` / `- [x]` 追踪，完成一项勾一项。
-> 当前状态：任务一（大语料）、任务三（多 seed）、任务四（smoke 过滤）已完成，任务 2a/2b 由 lhl 交付、dxz 验收；
-> 结果提交在 `df6fbe3` 及其后的文档提交上。`origin/main` 仍停在 `7794165`，本地领先若干提交（尚未推送）。
+> 当前状态：任务一（大语料）、任务三（多 seed）、任务四（smoke 过滤）、任务五（三方基线与长序列）已完成；任务 2a/2b 由 lhl 交付、dxz 验收。
+> 代码提交 `df6fbe3`（语料与断言）→ `c3e69a3`（自适应块数/batch + 推理作图）→ 本轮文档提交；`origin/main` 仍停在 `f4c80f2`，本地领先若干提交（尚未推送）。
 
 ## 决策依据
 
@@ -69,10 +69,30 @@ TODO：
 - [x] 硬闸门：同一 prompt、同一权重下，贪心解码 cached 与 full 输出逐 token 相同，写测试断言
 - [x] lhl 接口未就绪前先做任务一与任务四；接口到位后再集成，不自行实现递推
 - [x] 推理对照：生成长度 $T_{\text{gen}} \in \{64, 128, 256, 512\}$（显存不足可缩减并说明）（`benchmark.py` 取 64，batch ∈ {1, 4}）
-- [ ] 记录两种注意力的推理吞吐 tokens/s 与峰值显存，画图存 `docs/results/inference_*.png`（数值已写入报告 4.2；图未单独绘制）
+- [x] 记录两种注意力的推理吞吐 tokens/s 与峰值显存，画图存 `docs/results/inference_*.png`（`inference_cache.png`、`inference_decode.png`，数值见报告 4.6）
 - [x] 如实呈现结果；若缓存后 linear 无优势，照实写，不编造结论
 
 验收闸门：cached 与 full 生成逐 token 一致；推理对照曲线与数据文件齐全。
+
+## 任务五：三方基线与长序列（第三轮）
+
+**责任人**：dxz（模块 B/C）
+**涉及文件**：`src/data.py`、`src/experiment.py`、`experiment.py`、`tests/test_experiment.py`、`README.md`、`report-template.md`、`docs/results/`
+**动机**：上一轮 T≤1024 时 linear 全程慢于 SDPA，交叉点被输出投影掩盖；需要在更大 T 上让 $O(T)$ 与 $O(T^2)$ 的差别显形，并把「对论文口径」与「对现代实现」两条基线分开。
+
+TODO：
+
+- [x] 三方基线：linear / softmax-SDPA / softmax-explicit，T=128…4096，输出目录分开（`outputs/formal_v3_sdpa`、`outputs/formal_v3_explicit`）
+- [x] `metrics.json` 记录 `precision`、`softmax_backend`、`chunk_size`、`linear_kernel`、`batch_size(_requested/_adapted)`、`train_blocks`/`val_blocks`
+- [x] 长序列支持：`adaptive_block_count`（repeats==1 前提下只减块数：4096→64/16、8192→32/8、16384→16/4）与 `adaptive_batch_size`（16 384 token/步：2048→8、4096→4、8192→2、16384→1）
+- [x] T=8192/16384 只测 linear 与 SDPA，各复跑一次评估热漂移（比值 1.336/1.339 与 1.827/1.735）
+- [x] 三方吞吐图 `docs/results/three_way_throughput.png`：log-log、标注交叉点、explicit 超出实测范围用虚线 $O(T^2)$ 预测并注明「非实测」
+- [x] 说明不测 explicit 的长序列理由：T=8192/batch2 峰值 11 592.9 MiB 溢出、8.84 s/步；T=16384/batch1 OOM
+- [x] 推理侧强化：`benchmark_v3.csv` 覆盖 T=1024/2048/4096 × decode batch {1,4,8}，缓存字节与解码吞吐两张图
+- [x] 结论口径：同会话比值（不跨目录混算）、端到端 6% 余量需限定、逐位可复现只主张 linear 组
+- [x] 文档：README 与报告的结果/结论章节按 v3 数据整段重写
+
+验收闸门：`repeats == 1` 断言未关闭且块数自适应生效；三方数据齐全；T=16384 在 8GB 卡跑通；两张推理图与三方图入库；`pytest -q` 全绿。
 
 ### 共享接口契约
 
