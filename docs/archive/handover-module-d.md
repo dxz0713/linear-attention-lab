@@ -16,7 +16,7 @@
 - 逐组汇总：`docs/results/summary_v4.csv`（84 行，含轮次、`steady_tps`、`peak_mib`、`best_val_loss`、`git_commit`、时间戳）。
 - 比值：`docs/results/summary_v4_ratios.csv`（同一会话、同一 T 的相邻运行相除；T=4096 的 explicit 列留空并注明无效）。
 - 图：SDPA 组 `docs/results/comparison_curves.png` 与 `loss_curves_T{128,256,512,1024,2048,4096,8192,16384}.png`（8 张，来自 `r1_sdpa`，标签 `softmax SDPA`）；explicit 组 `docs/results/comparison_curves_explicit.png`（吞吐止于 2048）与 `loss_curves_T{128,256,512,1024,2048,4096}_explicit.png`（6 张，来自 `r1_explicit`，标签 `softmax explicit`，含有效的 T=4096 loss）；`docs/results/three_way_throughput.png`（六个 v4 目录，`--three-way-explicit-max 2048`）；`inference_cache.png` / `inference_decode.png`（来自 `benchmark_v3.csv`，v3 归档）。
-- 证据包：`outputs/formal_v4_paired_evidence.zip`（274 489 B，SHA256 `c5f676cf…0b1072`；84 组 metrics/history/samples + telemetry + summary），是 `outputs/` 中唯一被跟踪的文件；full 归档（313 MiB，含 `.pt`）被 gitignore，不要提交。
+- 证据包：`outputs/formal_v4_paired_evidence.zip`（284 175 B，SHA256 `9f03e9e9…f51112`；84 组 metrics/history/samples + telemetry + summary + `benchmark_v4.csv` 推理基准），与 `outputs/benchmark_v4.csv` 一起是 `outputs/` 中仅被跟踪的文件；full 归档（313 MiB，含 `.pt`）被 gitignore，不要提交。
 - 原始运行：实验机 `outputs/formal_v4_paired/r{1,2,3}_{sdpa,explicit}`（`metrics.json`、`history.json`、checkpoint），已 gitignore；仓库内没有原始输出。
 - 核与推理基准：`outputs/benchmark_v3.csv`（v3 归档，v4 未重跑）。
 
