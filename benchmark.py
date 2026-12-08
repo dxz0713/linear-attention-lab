@@ -136,6 +136,10 @@ def main(argv: list[str] | None = None) -> list[dict]:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--generate-only", action="store_true",
                         help="只跑生成基准（cached/full × decode batches），跳过训练核对比")
+    parser.add_argument("--attentions", nargs="+", choices=("linear", "softmax"),
+                        default=["linear", "softmax"], help="只跑指定注意力（默认两种）")
+    parser.add_argument("--modes", nargs="+", choices=("cached", "full"),
+                        default=["cached", "full"], help="只跑指定解码模式（cached 先跑）")
     parser.add_argument("--output", type=Path, default=Path("outputs/benchmark.csv"))
     args = parser.parse_args(argv)
     counts = [*args.lengths, *args.chunk_sizes, args.batch_size, *args.decode_batches, args.steps, args.repeats]
@@ -150,6 +154,16 @@ def main(argv: list[str] | None = None) -> list[dict]:
     rows = []
     vocab_size = 211
     tokens = torch.Generator(device=device).manual_seed(42)
+
+    def dump() -> None:
+        """每完成一行就落盘，长序列 OOM 或中断时保留已完成的结果。"""
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        fields = list(dict.fromkeys(key for row in rows for key in row))
+        with args.output.open("w", encoding="utf-8", newline="") as output:
+            writer = csv.DictWriter(output, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+
     comparisons = [("linear", "prefix", 64), *[("linear", "chunked", c) for c in args.chunk_sizes],
                    ("softmax", "sdpa", None)]
     for length in args.lengths:
@@ -164,30 +178,34 @@ def main(argv: list[str] | None = None) -> list[dict]:
                 metrics = benchmark_training(model, ids, targets, precision, args.warmup, args.steps)
                 rows.append({**options, "mode": "train", "attention": attention, "implementation": implementation,
                              "length": length, "batch_size": args.batch_size, "chunk_size": chunk_size, **metrics})
+                dump()
                 del model
             del ids, targets
 
         for batch in args.decode_batches:
             prompt = torch.randint(1, vocab_size, (batch, length), device=device, generator=tokens)
-            for attention in ("linear", "softmax"):
+            for attention in args.attentions:
                 torch.manual_seed(42)
                 model = TinyGPT(attention=attention, vocab_size=vocab_size, max_length=length + args.new_tokens)
                 model.to(device)
-                for cached in (False, True):
-                    metrics = benchmark_generation(
-                        model, prompt, args.new_tokens, cached, precision, args.warmup, args.repeats,
-                    )
+                for mode in args.modes:
+                    try:
+                        metrics = benchmark_generation(
+                            model, prompt, args.new_tokens, mode == "cached", precision,
+                            args.warmup, args.repeats,
+                        )
+                    except torch.OutOfMemoryError:
+                        torch.cuda.empty_cache()
+                        metrics = {"first_token_ms": None, "decode_tokens_per_second": None,
+                                   "peak_memory_bytes": None, "attention_cache_bytes": None,
+                                   "error": "oom"}
                     rows.append({**options, "mode": "generate", "attention": attention,
-                                 "implementation": "cached" if cached else "full", "length": length,
+                                 "implementation": mode, "length": length,
                                  "batch_size": batch, "new_tokens": args.new_tokens, **metrics})
+                    dump()
                 del model
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("w", encoding="utf-8", newline="") as output:
-        fields = list(dict.fromkeys(key for row in rows for key in row))
-        writer = csv.DictWriter(output, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
+    dump()
     print(f"{device} ({precision}): {len(rows)} rows → {args.output}")
     return rows
 

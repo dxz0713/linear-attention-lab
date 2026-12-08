@@ -14,6 +14,7 @@ __pycache__/
 # 实验产物与数据缓存（仅跟踪 v4 证据包，其余忽略）
 outputs/*
 !outputs/formal_v4_paired_evidence.zip
+!outputs/benchmark_v4.csv
 data/cache/
 data/*.cache
 *.cache
