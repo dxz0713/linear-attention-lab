@@ -134,6 +134,8 @@ def main(argv: list[str] | None = None) -> list[dict]:
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--generate-only", action="store_true",
+                        help="只跑生成基准（cached/full × decode batches），跳过训练核对比")
     parser.add_argument("--output", type=Path, default=Path("outputs/benchmark.csv"))
     args = parser.parse_args(argv)
     counts = [*args.lengths, *args.chunk_sizes, args.batch_size, *args.decode_batches, args.steps, args.repeats]
@@ -152,17 +154,18 @@ def main(argv: list[str] | None = None) -> list[dict]:
                    ("softmax", "sdpa", None)]
     for length in args.lengths:
         print(f"{device} ({precision}), length={length}", flush=True)
-        ids = torch.randint(1, vocab_size, (args.batch_size, length), device=device, generator=tokens)
-        targets = torch.randint(1, vocab_size, ids.shape, device=device, generator=tokens)
-        for attention, implementation, chunk_size in comparisons:
-            torch.manual_seed(42)
-            kwargs = {} if chunk_size is None else {"chunk_size": chunk_size, "linear_kernel": implementation}
-            model = TinyGPT(attention=attention, vocab_size=vocab_size, max_length=length, **kwargs).to(device)
-            metrics = benchmark_training(model, ids, targets, precision, args.warmup, args.steps)
-            rows.append({**options, "mode": "train", "attention": attention, "implementation": implementation,
-                         "length": length, "batch_size": args.batch_size, "chunk_size": chunk_size, **metrics})
-            del model
-        del ids, targets
+        if not args.generate_only:
+            ids = torch.randint(1, vocab_size, (args.batch_size, length), device=device, generator=tokens)
+            targets = torch.randint(1, vocab_size, ids.shape, device=device, generator=tokens)
+            for attention, implementation, chunk_size in comparisons:
+                torch.manual_seed(42)
+                kwargs = {} if chunk_size is None else {"chunk_size": chunk_size, "linear_kernel": implementation}
+                model = TinyGPT(attention=attention, vocab_size=vocab_size, max_length=length, **kwargs).to(device)
+                metrics = benchmark_training(model, ids, targets, precision, args.warmup, args.steps)
+                rows.append({**options, "mode": "train", "attention": attention, "implementation": implementation,
+                             "length": length, "batch_size": args.batch_size, "chunk_size": chunk_size, **metrics})
+                del model
+            del ids, targets
 
         for batch in args.decode_batches:
             prompt = torch.randint(1, vocab_size, (batch, length), device=device, generator=tokens)
