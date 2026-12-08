@@ -50,7 +50,7 @@ $$
 | [`src/models.py`](src/models.py)                                                             | `TinyGPT` 骨架、softmax（SDPA / explicit）与 linear 接入、缓存生成                     |
 | [`src/data.py`](src/data.py) / [`src/training.py`](src/training.py)                         | 分词、句子级 80/20 划分与无重复定长块打包、训练循环与计时/显存统计                       |
 | [`src/experiment.py`](src/experiment.py)                                                     | 序列长度对照实验矩阵、汇总统计与绘图逻辑                                                 |
-| [`train.py`](train.py) / [`experiment.py`](experiment.py) / [`benchmark.py`](benchmark.py) | 单次训练、批量对照实验、核级与缓存推理基准入口                                           |
+| [`train.py`](train.py) / [`experiment.py`](experiment.py) / [`benchmark.py`](benchmark.py) | 单次训练、批量对照实验与推理基准入口                                                     |
 | [`tests/`](tests/)                                                                           | 151 项单元测试（含 10 项 CUDA 测试），覆盖数值一致性、梯度、因果性、padding 与数据防泄漏 |
 
 ---
@@ -80,16 +80,12 @@ uv run --frozen --extra cu130 python experiment.py \
   --output-dir outputs/formal_explicit --seed 42 --corpus data/formal_corpus.txt \
   --lengths 128 256 512 1024 2048 4096 --epochs 20 --batch-size 16 --softmax-backend explicit
 
-# 5. 推理基准（v4：T=128–16384，batch=4 出图，CSV 含 1/4/8；warmup/repeats=1，仅看量级）
+# 5. 推理缓存与解码基准（T=128–16384，batch=4 出图，CSV 含 batch 1/4/8）
 uv run --frozen --extra cu130 python benchmark.py --device cuda --generate-only \
   --lengths 128 256 512 1024 2048 4096 8192 16384 --decode-batches 1 4 8 \
   --new-tokens 64 --batch-size 8 --warmup 1 --repeats 1 --output outputs/benchmark_v4.csv
 uv run --frozen --extra cu130 python experiment.py \
   --inference-csv outputs/benchmark_v4.csv --inference-plot-dir docs/results --cache-batch 4
-
-# 6. 训练核基准（v3 归档，v4 未重跑；仅保留命令供追溯）
-uv run --frozen --extra cu130 python benchmark.py --device cuda \
-  --lengths 1024 2048 4096 --decode-batches 1 4 8 --new-tokens 64 --batch-size 8 --output outputs/benchmark_v3.csv
 ```
 
 ---
@@ -98,9 +94,9 @@ uv run --frozen --extra cu130 python benchmark.py --device cuda \
 
 ### 实验设置
 
-正式端到端实验（v4，冻结版本）在 RTX 4060 Laptop（锁频 SM 2550 MHz / mem 8001 MHz）上完成，使用 Tiny Shakespeare 语料（[`data/formal_corpus.txt`](data/formal_corpus.txt)，40 000 行，word-level 词表 11 473），按 `seed=42` 先做句子级 80/20 划分再切无 padding 定长块并强制 `repeats == 1`（长序列仅减少块数、不重复文本）。训练超参为 `lr=3e-3`、`epochs=20`、batch 按 `min(16, 16384 // T)` 自适应以保持每步 token 数恒定（16 384）；完整重复 3 轮同会话配对（共 84 组），吞吐取去掉第 1 epoch 预热后的稳态值，比值均为同一会话、同一 $T$ 相邻运行的三轮中位数。
+正式端到端训练实验在 RTX 4060 Laptop（锁频 SM 2550 MHz / mem 8001 MHz）上完成，使用 Tiny Shakespeare 语料（[`data/formal_corpus.txt`](data/formal_corpus.txt)，40 000 行，word-level 词表 11 473），按 `seed=42` 先做句子级 80/20 划分再切无 padding 定长块并强制 `repeats == 1`（长序列仅减少块数、不重复文本）。训练超参为 `lr=3e-3`、`epochs=20`、batch 按 `min(16, 16384 // T)` 自适应以保持每步 token 数恒定（16 384）；完整重复 3 轮同会话配对（共 84 组），吞吐取去掉第 1 epoch 预热后的稳态值，比值均为同一会话、同一 $T$ 相邻运行的三轮中位数。
 
-### 1. 端到端训练吞吐、显存与验证损失（v4 三轮中位数）
+### 1. 端到端训练吞吐、显存与验证损失（三轮中位数）
 
 **训练吞吐（tokens/s）与加速比：**
 
@@ -111,7 +107,7 @@ uv run --frozen --extra cu130 python benchmark.py --device cuda \
 | 512   | 16（128/16）         | 373 936      | 217 131          | 308 059 | 0.824（0.823–0.827）           | **1.42**    |
 | 1024  | 16（128/16）         | 378 330      | 152 541          | 330 449 | 0.874（0.873–0.874）           | **2.16**    |
 | 2048  | 8（128/16）          | 351 875      | 94 265           | 330 181 | 0.938（0.938–0.939）           | **3.50**    |
-| 4096  | 4（64/16）           | 300 385      | 不采用（见注）   | 329 031 | **1.095（1.087–1.096）** | —                |
+| 4096  | 4（64/16）           | 300 385      | 不采用（见第 3 节） | 329 031 | **1.095（1.087–1.096）** | —                |
 | 8192  | 2（32/8）            | 243 108      | 未测（显存溢出） | 328 569 | **1.351（1.351–1.352）** | —                |
 | 16384 | 1（16/4）            | 174 967      | 未测（OOM）      | 326 795 | **1.868（1.865–1.868）** | —                |
 
@@ -133,17 +129,15 @@ uv run --frozen --extra cu130 python benchmark.py --device cuda \
 
 ![三方端到端训练吞吐对比](docs/results/three_way_throughput.png)
 
-> **图 1（三方端到端训练吞吐，log-log）**：综合 6 个 v4 会话绘制；explicit 实测止于 $T=2048$，虚线为 $O(T^2)$ 预测（非实测）；垂线标出对 SDPA 首次反超点 $T=4096$。图中点标为三轮均值（1.09× / 1.867×）、误差棒为 min–max，上表为三轮中位数（1.095 / 1.868）。
+> **图 1（三方端到端训练吞吐，log-log）**：综合 3 轮配对（6 个会话）绘制；explicit 实测止于 $T=2048$，虚线为 $O(T^2)$ 预测（非实测）；垂线标出对 SDPA 首次反超点 $T=4096$。图中点标为三轮均值（1.09× / 1.867×）、误差棒为 min–max，上表为三轮中位数（1.095 / 1.868）。
 
 ![softmax SDPA vs linear 三面板对比曲线](docs/results/comparison_curves.png)
 
 > **图 2（SDPA vs linear 三面板，`r1_sdpa`）**：从左至右为最终交叉熵、训练吞吐与峰值显存。explicit 组三面板图与各长度逐 epoch loss 曲线见 [`docs/results/`](docs/results/)（含 [`comparison_curves_explicit.png`](docs/results/comparison_curves_explicit.png) 与 [`loss_curves_T4096.png`](docs/results/loss_curves_T4096.png) 等）。
 
-### 2. 缓存推理（v4，`benchmark_v4.csv`）与训练核基准（v3 归档）
+### 2. 缓存推理与解码吞吐
 
-训练核基准仍来自 `outputs/benchmark_v3.csv`（v3 归档，batch=8，6 次测量）：linear/SDPA 核级区间在 2048 为 0.66–0.92×、4096 为 **1.27–1.54×**，与端到端方向一致；**不与 v4 端到端数值混比**。
-
-缓存/解码基准本轮用 `--generate-only` 重跑，覆盖 **T=128–16384（8 个长度）**，结果在 [`outputs/benchmark_v4.csv`](outputs/benchmark_v4.csv)（CSV 含 decode batch `{1,4,8}`），图取 **batch=4**；共 96 行（8 T × 3 batch × 2 attention × 2 mode），无 OOM。生成长度 64、`warmup 1 + repeats 1`（单次测量，仅看量级；缓存字节是确定性量），GPU 未锁频。
+推理基准使用 `benchmark.py --generate-only` 覆盖 **T=128–16384（8 个长度）** × decode batch `{1, 4, 8}` × `{linear, softmax}` × `{cached, full}`，共 96 组（无 OOM），完整结果见 [`outputs/benchmark_v4.csv`](outputs/benchmark_v4.csv)。每组生成长度 64 token、`warmup=1`、`repeats=1`（GPU 未锁频；缓存字节为确定性量，解码吞吐为单次测量，主要观察跨 $T$ 趋势与量级）。下表与图 3–4 展示 `batch=4` 的结果：
 
 | T | linear 缓存 (B) | softmax KV 缓存 (B) | 缓存比值 | linear cached / full (tok/s) | softmax cached / full (tok/s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -160,14 +154,14 @@ uv run --frozen --extra cu130 python benchmark.py --device cuda \
 
 ![解码吞吐对比](docs/results/inference_decode.png)
 
-> **图 3–4（缓存字节与解码吞吐，batch=4，来自 `benchmark_v4.csv`，T=128–16384）**：linear 状态缓存与 $T$ 无关（恒定 34 816 B）；$T=16384$ 时 softmax KV cache 为 33 683 456 B，比值 **967.47×**。cached 解码显著快于 full prefix（$T=16384$：linear 2 181 vs 185、softmax 2 138 vs 2 tok/s），但 linear cached 的绝对速度仍低于 softmax cached（极小模型、launch 开销主导）。短 $T$ 的 full 可能略快于 cached（如 T=128 的 softmax），属单次测量噪声；跨 T 只看趋势与量级。
+> **图 3–4（缓存字节与解码吞吐，batch=4，T=128–16384）**：linear 状态缓存与 $T$ 无关（恒定 34 816 B）；$T=16384$ 时 softmax KV cache 增长至 33 683 456 B，比值达 **967.47×**。启用缓存后解码显著快于全前缀重算（$T=16384$：linear 2 181 vs 185 tok/s，softmax 2 138 vs 2 tok/s）。在主体区间（$T=256\text{–}8192$），因模型极小（`d_model=64`、2 层）受 kernel launch 开销主导，linear cached 绝对速度仍低于走融合 SDPA 的 softmax cached（约 0.60–0.68×）；$T=128$ 与 $T=16384$ 的轻微反超（1 509 vs 1 490、2 181 vs 2 138）以及 $T=128$ 处 softmax full 略快于 cached，均属未锁频单次测量波动（同为 $T=16384$、batch=8 时仍为 2 091 vs 3 418 tok/s）。
 
 ### 3. 核心分析与边界说明
 
 - **交叉点偏后的原因**：11 473 维输出投影（$d_{\text{model}} \times V$）主导了短序列端到端耗时，且 SDPA 为访存友好的融合分块实现；只有在长序列（$T \ge 4096$）下注意力 $O(T)$ 与 $O(T^2)$ 的复杂度差距才成为主导项。
 - **explicit 的数据边界**：explicit $T=4096$ 在锁频下出现异常掉速（11.0k vs 解锁诊断 38.6k tok/s），已从图、比值与结论中剔除（其 loss 轨迹有效）；$T=8192$ 峰值 11 592.9 MiB 溢出至系统内存，$T=16384$ 直接 OOM，故 $T \ge 8192$ 未测 explicit。
-- **实验局限**：v4 运行期间无连续 GPU 遥测采样（锁定状态由跑前查询与低轮间波动间接支持）；仅测试单特征映射（ELU+1）、单语料前缀切块、单模型规模与单 seed，跨 $T$ loss 因块数变化（128→64→32→16）不可直接横向比较。
-- **完整数据与归档**：84 组逐组汇总见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv) 与 [`summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)，推理基准见 [`outputs/benchmark_v4.csv`](outputs/benchmark_v4.csv)，原始 JSON 指标证据包见 [`outputs/formal_v4_paired_evidence.zip`](outputs/formal_v4_paired_evidence.zip)，完整过程记录与详尽版分析见 [`docs/archive/report-template.md`](docs/archive/report-template.md)。
+- **实验局限**：正式训练期间无连续 GPU 遥测采样（锁定状态由跑前查询与低轮间波动间接支持）；仅测试单特征映射（ELU+1）、单语料前缀切块、单模型规模与单 seed，跨 $T$ loss 因块数变化（128→64→32→16）不可直接横向比较。
+- **完整数据与证据归档**：84 组训练汇总见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv) 与 [`summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)，96 组推理基准见 [`outputs/benchmark_v4.csv`](outputs/benchmark_v4.csv)，原始 JSON 指标与遥测证据包见 [`outputs/formal_v4_paired_evidence.zip`](outputs/formal_v4_paired_evidence.zip)。
 
 ---
 
