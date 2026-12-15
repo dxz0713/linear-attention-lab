@@ -349,8 +349,9 @@ def write_multiseed_summary(
     """把多个 seed 的独立实验目录汇总成 ``(注意力, T)`` 的均值 ± 标准差表。
 
     每个 ``output_dirs[i]`` 是一次完整矩阵运行的输出目录（通常对应一个 seed）。统计量用样本标准差
-    （``ddof=1``，n=3 时除以 2）；只有 1 个 seed 时标准差留空。各 run 的 epochs / batch_size /
-    max_batches 必须一致，否则抛出 ValueError，避免把 smoke 与正式运行混在一起统计。
+    （``ddof=1``，n=3 时除以 2）；只有 1 个 seed 时标准差留空。所有 run 的 epochs /
+    max_batches 必须一致；同一序列长度下的 batch_size 必须一致。不同长度可以使用不同
+    batch_size，以支持按序列长度自适应 batch 的正式实验。
     """
 
     rows: list[dict[str, Any]] = []
@@ -358,10 +359,17 @@ def write_multiseed_summary(
         rows.extend(discover_results(output_dir, include_smoke=include_smoke))
     if not rows:
         raise ValueError("no runs found in the given output directories")
-    for field in ("epochs", "batch_size", "max_batches"):
+    for field in ("epochs", "max_batches"):
         values = {row.get(field) for row in rows}
         if len(values) != 1:
             raise ValueError(f"cannot aggregate runs with different {field}: {sorted(map(str, values))}")
+    for length in {int(row["max_length"]) for row in rows}:
+        values = {row.get("batch_size") for row in rows if int(row["max_length"]) == length}
+        if len(values) != 1:
+            raise ValueError(
+                f"cannot aggregate runs with different batch_size at T={length}: "
+                f"{sorted(map(str, values))}"
+            )
 
     grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for row in rows:

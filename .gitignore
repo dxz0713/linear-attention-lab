@@ -11,10 +11,14 @@ __pycache__/
 *.pt
 *.zip
 
-# 实验产物与数据缓存（仅跟踪 v4 证据包，其余忽略）
+# 实验产物与数据缓存（只跟踪用于报告的汇总结果和证据）
 outputs/*
 !outputs/formal_v4_paired_evidence.zip
 !outputs/benchmark_v4.csv
+!outputs/benchmark_v5_complete.csv
+!outputs/stability_v1/
+outputs/stability_v1/*
+!outputs/stability_v1/summary_multiseed.csv
 data/cache/
 data/*.cache
 *.cache

@@ -476,21 +476,22 @@ def test_multiseed_summary_reports_mean_and_std(tmp_path):
     seeds = (42, 43, 44)
     values = {"best_val_loss": (4.0, 5.0, 6.0), "steady_state_tokens_per_second": (100.0, 200.0, 300.0)}
     for index, seed in enumerate(seeds):
-        for attention in ATTENTIONS:
-            run_dir = tmp_path / f"s{seed}" / f"{attention}_T64"
-            run_dir.mkdir(parents=True)
-            (run_dir / "metrics.json").write_text(json.dumps({
-                "attention": attention, "max_length": 64, "seed": seed, "smoke": False,
-                "max_batches": None, "epochs": 20, "batch_size": 16,
-                "final_train_loss": 1.0, "final_val_loss": 9.0,
-                "best_val_loss": values["best_val_loss"][index],
-                "steady_state_tokens_per_second": values["steady_state_tokens_per_second"][index],
-                "peak_memory_mib": None,
-            }), encoding="utf-8")
+        for length, batch_size in ((64, 16), (128, 8)):
+            for attention in ATTENTIONS:
+                run_dir = tmp_path / f"s{seed}" / f"{attention}_T{length}"
+                run_dir.mkdir(parents=True)
+                (run_dir / "metrics.json").write_text(json.dumps({
+                    "attention": attention, "max_length": length, "seed": seed, "smoke": False,
+                    "max_batches": None, "epochs": 20, "batch_size": batch_size,
+                    "final_train_loss": 1.0, "final_val_loss": 9.0,
+                    "best_val_loss": values["best_val_loss"][index],
+                    "steady_state_tokens_per_second": values["steady_state_tokens_per_second"][index],
+                    "peak_memory_mib": None,
+                }), encoding="utf-8")
     path = write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms.csv")
     with path.open(encoding="utf-8", newline="") as handle:
         rows = list(csv.DictReader(handle))
-    assert len(rows) == 2  # 两种注意力 × 1 个长度
+    assert len(rows) == 4  # 两种注意力 × 2 个长度；batch size 可随长度自适应
     softmax = rows[0]
     assert softmax["attention"] == "softmax" and softmax["n_seeds"] == "3"
     assert softmax["seeds"] == "42 43 44"
@@ -498,12 +499,18 @@ def test_multiseed_summary_reports_mean_and_std(tmp_path):
     assert float(softmax["best_val_loss_std"]) == pytest.approx(1.0)  # 样本标准差（ddof=1）
     assert float(softmax["steady_state_tokens_per_second_mean"]) == pytest.approx(200.0)
     assert softmax["peak_memory_mib_mean"] == "" and softmax["peak_memory_mib_std"] == ""
-    # 混入不同 epochs 的运行要拒绝，避免把 smoke 与正式运行统计在一起。
+    # 同一长度的不同 seed / 注意力必须保持 batch size 一致。
     mixed = json.loads((tmp_path / "s42" / "softmax_T64" / "metrics.json").read_text(encoding="utf-8"))
+    mixed["batch_size"] = 8
+    (tmp_path / "s42" / "softmax_T64" / "metrics.json").write_text(json.dumps(mixed), encoding="utf-8")
+    with pytest.raises(ValueError, match="different batch_size at T=64"):
+        write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms2.csv")
+    # 混入不同 epochs 的运行要拒绝，避免把 smoke 与正式运行统计在一起。
+    mixed["batch_size"] = 16
     mixed["epochs"] = 2
     (tmp_path / "s42" / "softmax_T64" / "metrics.json").write_text(json.dumps(mixed), encoding="utf-8")
     with pytest.raises(ValueError, match="different epochs"):
-        write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms2.csv")
+        write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms3.csv")
 
 
 def test_adaptive_block_count_keeps_repeats_one_for_long_sequences():
