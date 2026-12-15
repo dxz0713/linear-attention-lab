@@ -277,7 +277,7 @@ Linear 缓存大小不随上下文长度变化；在 `T=16384` 时约比 SDPA KV
 
 ![v5 统一预热后的重复测量解码吞吐对比](docs/results/v5_uniform_warmup/inference_decode.png)
 
-- **完整数据与证据归档**：84 组原始配对训练汇总见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv) 与 [`summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)。历史推理基准、v1/v2 多 seed 汇总、统一预热推理结果、v4 原始指标与遥测证据包，均收录于[输出数据归档](outputs/output_data.zip)，并保留原有 `outputs/` 相对路径。解压到仓库根目录即可还原报告引用的数据文件；`outputs/` 中只有此归档纳入 Git，其余内容均忽略。
+- **完整数据与证据归档**：84 组原始配对训练汇总见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv) 与 [`summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)。历史推理基准、v1/v2 多 seed 汇总及逐次运行的指标、训练历史与图表、统一预热推理结果、v4 原始指标与遥测证据包，均收录于[输出数据归档](outputs/output_data.zip)，并保留原有 `outputs/` 相对路径。归档不包含模型检查点（`.pt`），以将单个 ZIP 控制在 GitHub 文件大小限制以内；需要权重时可通过复现实验重新生成。解压到仓库根目录即可还原报告数据与逐次运行记录；`outputs/` 中只有此归档纳入 Git，其余内容均忽略。
 
 ---
 
