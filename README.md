@@ -119,7 +119,7 @@ uv run --frozen --extra cu130 python experiment.py \
 foreach ($seed in 42, 43, 44) {
     uv run --frozen --extra cu130 python experiment.py `
         --output-dir "outputs/stability_v2/train_seed$seed" --seed $seed --split-seed 42 `
-        --device cuda --precision bf16 `
+        --device cuda --precision bf16 --no-save-checkpoints `
         --corpus data/formal_corpus.txt --lengths 1024 2048 4096 8192 16384 `
         --epochs 20 --batch-size 16 --softmax-backend sdpa --chunk-size 32 --linear-kernel chunked
     if ($LASTEXITCODE -ne 0) { throw "Training failed for seed $seed" }

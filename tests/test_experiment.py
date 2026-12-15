@@ -279,6 +279,16 @@ def test_full_matrix_records_everything(tmp_path):
         assert samples.count("prompt: deep learning") == 1
 
 
+def test_no_save_checkpoints_keeps_other_run_artifacts(tmp_path):
+    results = run_matrix(tmp_path, "--no-save-checkpoints", lengths=[8])
+    assert len(results) == len(ATTENTIONS)
+    for row in results:
+        run_dir = Path(row["output_dir"])
+        assert not (run_dir / "checkpoint.pt").exists()
+        for name in ("metrics.json", "history.json", "training_curves.png", "samples.txt"):
+            assert (run_dir / name).is_file()
+
+
 def test_training_seed_is_independent_from_split_seed(tmp_path):
     results = run_matrix(tmp_path, "--seed", "43", "--split-seed", "42")
     assert {row["seed"] for row in results} == {43}

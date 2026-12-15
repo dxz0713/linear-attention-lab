@@ -65,6 +65,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--overwrite", action="store_true",
                         help="允许覆盖已存在 metrics.json 的运行目录（默认拒绝）")
+    parser.add_argument("--no-save-checkpoints", dest="save_checkpoints", action="store_false",
+                        help="不保存 checkpoint.pt（仍保存指标、训练历史与图表）")
     parser.add_argument("--plot-only", action="store_true",
                         help="不训练，只根据已有 metrics.json / history.json 重画汇总与曲线")
     parser.add_argument("--corpus", type=str, default=DEFAULT_CORPUS, help="语料文件路径")
@@ -185,6 +187,7 @@ def main(argv: list[str] | None = None) -> list[dict]:
         device=args.device,
         overwrite=args.overwrite,
         corpus=args.corpus,
+        save_checkpoints=args.save_checkpoints,
         hyperparams=hyperparams(args),
         train_blocks=args.train_blocks,
         val_blocks=args.val_blocks,
