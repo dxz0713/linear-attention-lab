@@ -219,7 +219,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Inference plot generation failed' }
 
 ### 2. 缓存推理与解码吞吐
 
-推理基准使用 `benchmark.py --generate-only` 覆盖 **T=128–16384（8 个长度）** × decode batch `{1, 4, 8}` × `{linear, softmax}` × `{cached, full}`，共 96 组（无 OOM），完整结果收录于[输出数据归档](docs/results/output_data.zip)的 `outputs/benchmark_v4.csv`。每组生成长度 64 token、`warmup=1`、`repeats=1`（GPU 未锁频；缓存字节为确定性量，解码吞吐为单次测量，主要观察跨 $T$ 趋势与量级）。下表与图 3–4 展示 `batch=4` 的结果：
+推理基准使用 `benchmark.py --generate-only` 覆盖 **T=128–16384（8 个长度）** × decode batch `{1, 4, 8}` × `{linear, softmax}` × `{cached, full}`，共 96 组（无 OOM），完整结果收录于[输出数据归档](outputs/output_data.zip)的 `outputs/benchmark_v4.csv`。每组生成长度 64 token、`warmup=1`、`repeats=1`（GPU 未锁频；缓存字节为确定性量，解码吞吐为单次测量，主要观察跨 $T$ 趋势与量级）。下表与图 3–4 展示 `batch=4` 的结果：
 
 | T | linear 缓存 (B) | softmax KV 缓存 (B) | 缓存比值 | linear cached / full (tok/s) | softmax cached / full (tok/s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -243,7 +243,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Inference plot generation failed' }
 - **交叉点偏后的原因**：11 473 维输出投影（$d_{\text{model}} \times V$）主导了短序列端到端耗时，且 SDPA 为访存友好的融合分块实现；只有在长序列（$T \ge 4096$）下注意力 $O(T)$ 与 $O(T^2)$ 的复杂度差距才成为主导项。
 - **explicit 的数据边界**：explicit $T=4096$ 在锁频下出现异常掉速（11.0k vs 解锁诊断 38.6k tok/s），已从图、比值与结论中剔除（其 loss 轨迹有效）；$T=8192$ 峰值 11 592.9 MiB 溢出至系统内存，$T=16384$ 直接 OOM，故 $T \ge 8192$ 未测 explicit。
 - **实验局限与复现记录**：正式实验期间无连续 GPU 遥测采样（锁定状态由跑前查询与低轮间波动间接支持）；仍只测试单特征映射（ELU+1）、单语料和单模型规模。跨 $T$ 的 loss 因训练块数变化（128→64→32→16）不可直接横向比较。多 seed 数量为 3，适合检查当前固定划分下的训练随机性，不构成普适性能保证。
-- **固定划分的多 seed 稳定性实验**：使用句子级 `split_seed=42`，训练 seed 为 `42/43/44`；每个 seed 对 `T=1024–16384` 的 linear 与 SDPA 各训练一次（共 30 组）。下表为稳态吞吐和最佳验证 loss 的均值 ± 样本标准差，完整数据收录于[输出数据归档](docs/results/output_data.zip)的 `outputs/stability_v2/summary_multiseed.csv`。所有运行记录了相同划分 seed；归档中的 v1 结果使用随训练 seed 改变的数据划分，仅作探索性历史数据，不与 v2 合并。
+- **固定划分的多 seed 稳定性实验**：使用句子级 `split_seed=42`，训练 seed 为 `42/43/44`；每个 seed 对 `T=1024–16384` 的 linear 与 SDPA 各训练一次（共 30 组）。下表为稳态吞吐和最佳验证 loss 的均值 ± 样本标准差，完整数据收录于[输出数据归档](outputs/output_data.zip)的 `outputs/stability_v2/summary_multiseed.csv`。所有运行记录了相同划分 seed；归档中的 v1 结果使用随训练 seed 改变的数据划分，仅作探索性历史数据，不与 v2 合并。
 
 | T | SDPA 稳态吞吐 (tokens/s) | Linear 稳态吞吐 (tokens/s) | Linear / SDPA | SDPA 最佳验证 Loss | Linear 最佳验证 Loss |
 |---:|---:|---:|---:|---:|---:|
@@ -259,7 +259,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Inference plot generation failed' }
 
 ### 4. 重复推理基准（7 次测量的中位数）
 
-补充基准覆盖 `T={128,1024,4096,8192,16384}`、decode batch `{1,4}`、两种注意力与 cached/full 模式，共 40 组。每组生成 64 token，预热 3 次并重复测量 7 次，报告解码吞吐中位数。最终统一预热数据收录于[输出数据归档](docs/results/output_data.zip)的 `outputs/benchmark_v5_uniform_warmup.csv`；`T=16384, batch=4, softmax, full` 单独重测后为 `2.23 tok/s`。其余 39 行沿用原 v5 基准，补测行来自提交 `0517b28`；基准与模型实现自原始运行提交 `d72fb03` 起未改变。
+补充基准覆盖 `T={128,1024,4096,8192,16384}`、decode batch `{1,4}`、两种注意力与 cached/full 模式，共 40 组。每组生成 64 token，预热 3 次并重复测量 7 次，报告解码吞吐中位数。最终统一预热数据收录于[输出数据归档](outputs/output_data.zip)的 `outputs/benchmark_v5_uniform_warmup.csv`；`T=16384, batch=4, softmax, full` 单独重测后为 `2.23 tok/s`。其余 39 行沿用原 v5 基准，补测行来自提交 `0517b28`；基准与模型实现自原始运行提交 `d72fb03` 起未改变。
 
 | T | Linear cache (B) | SDPA KV cache (B) | 缓存比值 | Linear cached / full (tok/s) | SDPA cached / full (tok/s) |
 |---:|---:|---:|---:|---:|---:|
@@ -277,7 +277,7 @@ Linear 缓存大小不随上下文长度变化；在 `T=16384` 时约比 SDPA KV
 
 ![v5 统一预热后的重复测量解码吞吐对比](docs/results/v5_uniform_warmup/inference_decode.png)
 
-- **完整数据与证据归档**：84 组原始配对训练汇总见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv) 与 [`summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)。历史推理基准、v1/v2 多 seed 汇总、统一预热推理结果、v4 原始指标与遥测证据包，均收录于[输出数据归档](docs/results/output_data.zip)，并保留原有 `outputs/` 相对路径。解压到仓库根目录即可还原报告引用的数据文件；`outputs/` 本身整体由 Git 忽略。
+- **完整数据与证据归档**：84 组原始配对训练汇总见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv) 与 [`summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)。历史推理基准、v1/v2 多 seed 汇总、统一预热推理结果、v4 原始指标与遥测证据包，均收录于[输出数据归档](outputs/output_data.zip)，并保留原有 `outputs/` 相对路径。解压到仓库根目录即可还原报告引用的数据文件；`outputs/` 中只有此归档纳入 Git，其余内容均忽略。
 
 ---
 

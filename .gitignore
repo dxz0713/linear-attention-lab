@@ -10,10 +10,11 @@ __pycache__/
 # 模型权重 / 压缩包
 *.pt
 *.zip
-!docs/results/output_data.zip
+!outputs/output_data.zip
 
 # 实验产物与数据缓存
-outputs/
+outputs/*
+!outputs/output_data.zip
 data/cache/
 data/*.cache
 *.cache
