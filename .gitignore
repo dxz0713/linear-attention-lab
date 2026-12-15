@@ -10,19 +10,10 @@ __pycache__/
 # 模型权重 / 压缩包
 *.pt
 *.zip
+!docs/results/output_data.zip
 
-# 实验产物与数据缓存（只跟踪用于报告的汇总结果和证据）
-outputs/*
-!outputs/formal_v4_paired_evidence.zip
-!outputs/benchmark_v4.csv
-!outputs/benchmark_v5_complete.csv
-!outputs/stability_v1/
-outputs/stability_v1/*
-!outputs/stability_v1/summary_multiseed.csv
-!outputs/stability_v2/
-outputs/stability_v2/*
-!outputs/stability_v2/summary_multiseed.csv
-!outputs/benchmark_v5_uniform_warmup.csv
+# 实验产物与数据缓存
+outputs/
 data/cache/
 data/*.cache
 *.cache
