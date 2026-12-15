@@ -4,8 +4,8 @@
 
 ## 核心结论
 
-- **训练吞吐交叉点经多 seed 复验**：在 RTX 4060 Laptop 上使用相同 TinyGPT、BF16 和训练设置，3 个 seed 的稳态吞吐显示，Linear 在 `T=1024/2048` 为 SDPA 的约 `0.86×/0.94×`，从 `T=4096` 起反超，`T=4096/8192/16384` 分别约 `1.09×/1.35×/1.88×`。这是本项目模型、语料和硬件条件下的测量结果，不代表所有实现与设备。
-- **长序列缓存更省空间，但不必然解码更快**：`T=16384, batch=4` 时，Linear 状态约 `34.8 KB`，SDPA KV cache 约 `33.7 MB`（约 `967×`）；但 7 次重复测量的缓存解码吞吐约为 Linear `1108 tok/s`、SDPA `1771 tok/s`。本实验的小模型上，融合 SDPA 的速度仍占优。
+- **固定划分后的训练吞吐交叉点**：在 RTX 4060 Laptop 上固定句子级数据划分（`split_seed=42`），只改变训练 seed（42/43/44）。Linear 在 `T=1024/2048` 的稳态吞吐分别为 SDPA 的约 `0.87×/0.94×`；从 `T=4096` 起反超，在 `T=4096/8192/16384` 达约 `1.09×/1.37×/1.87×`。这是当前 TinyGPT、语料和硬件条件下的测量结果。
+- **长序列缓存更省空间，但不必然解码更快**：`T=16384, batch=4` 时，Linear 状态约 `34.8 KB`，SDPA KV cache 约 `33.7 MB`（约 `967×`）；统一预热后的 7 次测量中，缓存解码吞吐约为 Linear `1108 tok/s`、SDPA `1771 tok/s`。此模型上融合 SDPA 速度仍占优。
 - **验证质量总体接近，长序列存在过拟合迹象**：3 seed 的最佳验证 loss 均值差距较小；在最长序列下两种方法的最终验证 loss 均高于各自最佳值，需结合完整曲线解读，不能仅凭训练 loss 判断泛化。
 
 ## 组员名单与分工
@@ -14,6 +14,24 @@
 | ------ | ------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | 代星竹 | `241870210` | 模块 B（模型集成与训练）、模块 C（对照实验与可视化） | `TinyGPT` 骨架与数据管道、softmax（SDPA / explicit）与 linear 统一接口、缓存推理集成、RTX 4060 对照实验执行与图表生成              |
 | 林宏力 | `241870242` | 模块 A（核心实现与单测）、模块 D（文档与仓库整理）   | 论文公式整理、`src/attention.py` 线性注意力（非因果 / 因果 / padding 掩码）与递推状态接口、数值一致性与梯度单测、README 与引用整理 |
+
+可以按 Git 作者查看分工对应的提交与文件记录（`DXZ` 对应代星竹，`lhl2006` 对应林宏力）；在仓库根目录运行：
+
+```powershell
+git log --format="%h %an %s" --no-merges
+git log --stat --author="DXZ" --no-merges
+git log --stat --author="lhl2006" --no-merges
+```
+
+### 干净环境最小复现与核验
+
+```powershell
+git log --format="%h %an %s" -10
+uv sync --frozen --extra cu130
+uv run --frozen --extra cu130 python -c "import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))"
+uv run --frozen --extra cu130 pytest -q
+uv run --frozen --extra cu130 python experiment.py --smoke --lengths 128 --max-batches 2 --epochs 2 --device cuda --output-dir outputs/repro_check
+```
 
 
 ---
@@ -97,10 +115,11 @@ uv run --frozen --extra cu130 python experiment.py \
 以下为补充统计实验的 PowerShell 命令。可直接在 Windows PowerShell 中运行；训练约需数小时，已完成时无需重跑。
 
 ```powershell
-# 三个随机种子分别训练；每个 seed 的结果写入独立目录
+# 固定句子级数据划分（split seed=42），只改变训练随机种子
 foreach ($seed in 42, 43, 44) {
     uv run --frozen --extra cu130 python experiment.py `
-        --output-dir "outputs/stability_v1/seed$seed" --seed $seed --device cuda --precision bf16 `
+        --output-dir "outputs/stability_v2/train_seed$seed" --seed $seed --split-seed 42 `
+        --device cuda --precision bf16 `
         --corpus data/formal_corpus.txt --lengths 1024 2048 4096 8192 16384 `
         --epochs 20 --batch-size 16 --softmax-backend sdpa --chunk-size 32 --linear-kernel chunked
     if ($LASTEXITCODE -ne 0) { throw "Training failed for seed $seed" }
@@ -108,8 +127,8 @@ foreach ($seed in 42, 43, 44) {
 
 # 汇总各 seed 的均值与样本标准差
 uv run --frozen --extra cu130 python experiment.py `
-    --multiseed-dirs outputs/stability_v1/seed42 outputs/stability_v1/seed43 outputs/stability_v1/seed44 `
-    --multiseed-csv outputs/stability_v1/summary_multiseed.csv
+    --multiseed-dirs outputs/stability_v2/train_seed42 outputs/stability_v2/train_seed43 outputs/stability_v2/train_seed44 `
+    --multiseed-csv outputs/stability_v2/summary_multiseed.csv
 if ($LASTEXITCODE -ne 0) { throw 'Multi-seed summary failed' }
 
 # 重复推理基准：warmup=3、repeats=7
@@ -119,29 +138,35 @@ uv run --frozen --extra cu130 python benchmark.py `
     --new-tokens 64 --warmup 3 --repeats 7 --output outputs/benchmark_v5.csv
 if ($LASTEXITCODE -ne 0) { throw 'Inference benchmark failed' }
 
-# 长序列 batch=4 的 softmax full 单独补测；若从头复现，需先完成上面的 39 组。
+# 长序列 batch=4 的 softmax full 单独补测，使用相同的预热与重复次数
 uv run --frozen --extra cu130 python benchmark.py `
     --device cuda --precision bf16 --generate-only `
     --lengths 16384 --decode-batches 4 --attentions softmax --modes full `
-    --new-tokens 64 --warmup 1 --repeats 7 --output outputs/benchmark_v5_tail.csv
+    --new-tokens 64 --warmup 3 --repeats 7 --output outputs/benchmark_v5_tail_w3.csv
 if ($LASTEXITCODE -ne 0) { throw 'Inference tail benchmark failed' }
 
-# 合并并校验 39 + 1 条结果（@(...) 可确保单行 CSV 仍作为数组处理）
-$base = @(Import-Csv outputs/benchmark_v5.csv)
-$tail = @(Import-Csv outputs/benchmark_v5_tail.csv)
-if ($base.Count -ne 39) { throw "Expected 39 base rows, got $($base.Count)" }
+# 用统一预热的尾项替换旧合并表中的同一项，避免重复组合
+$prior = @(Import-Csv outputs/benchmark_v5_complete.csv)
+$tail = @(Import-Csv outputs/benchmark_v5_tail_w3.csv)
+if ($prior.Count -ne 40) { throw "Expected 40 prior rows, got $($prior.Count)" }
 if ($tail.Count -ne 1) { throw "Expected 1 tail row, got $($tail.Count)" }
 if ($tail[0].length -ne '16384' -or $tail[0].batch_size -ne '4' -or
     $tail[0].attention -ne 'softmax' -or $tail[0].implementation -ne 'full') {
     throw 'Tail row does not match the requested benchmark case'
 }
-@($base) + @($tail) | Export-Csv outputs/benchmark_v5_complete.csv -NoTypeInformation -Encoding utf8
-$complete = @(Import-Csv outputs/benchmark_v5_complete.csv)
+$base = @($prior | Where-Object {
+    -not ($_.length -eq '16384' -and $_.batch_size -eq '4' -and
+        $_.attention -eq 'softmax' -and $_.implementation -eq 'full')
+})
+if ($base.Count -ne 39) { throw "Expected 39 non-tail rows, got $($base.Count)" }
+@($base) + @($tail) | Export-Csv outputs/benchmark_v5_uniform_warmup.csv -NoTypeInformation -Encoding utf8
+$complete = @(Import-Csv outputs/benchmark_v5_uniform_warmup.csv)
 if ($complete.Count -ne 40) { throw "Expected 40 combined rows, got $($complete.Count)" }
 
 # 重新生成推理图（会更新 docs/results 中对应图片）
 uv run --frozen --extra cu130 python experiment.py `
-    --inference-csv outputs/benchmark_v5_complete.csv --inference-plot-dir docs/results/v5 --cache-batch 4
+    --inference-csv outputs/benchmark_v5_uniform_warmup.csv `
+    --inference-plot-dir docs/results/v5_uniform_warmup --cache-batch 4
 if ($LASTEXITCODE -ne 0) { throw 'Inference plot generation failed' }
 ```
 
@@ -217,22 +242,24 @@ if ($LASTEXITCODE -ne 0) { throw 'Inference plot generation failed' }
 
 - **交叉点偏后的原因**：11 473 维输出投影（$d_{\text{model}} \times V$）主导了短序列端到端耗时，且 SDPA 为访存友好的融合分块实现；只有在长序列（$T \ge 4096$）下注意力 $O(T)$ 与 $O(T^2)$ 的复杂度差距才成为主导项。
 - **explicit 的数据边界**：explicit $T=4096$ 在锁频下出现异常掉速（11.0k vs 解锁诊断 38.6k tok/s），已从图、比值与结论中剔除（其 loss 轨迹有效）；$T=8192$ 峰值 11 592.9 MiB 溢出至系统内存，$T=16384$ 直接 OOM，故 $T \ge 8192$ 未测 explicit。
-- **实验局限**：正式训练期间无连续 GPU 遥测采样（锁定状态由跑前查询与低轮间波动间接支持）；仍只测试单特征映射（ELU+1）、单语料和单模型规模。v4 主实验的三轮重复使用 seed 42，补充多 seed 实验仅覆盖 `T=1024–16384` 与 SDPA；跨 $T$ loss 因训练块数变化（128→64→32→16）不可直接横向比较。多 seed 数量为 3，适合检查本实验的波动，不构成普适性能保证。
-- **补充多 seed 稳定性实验**：在 seed `42/43/44` 下，对 `T=1024–16384` 的 linear 与 SDPA 各训练一次（30 组），其他设置相同。下表为稳态训练吞吐和最佳验证 loss 的跨 seed 均值 ± 样本标准差；显存峰值在同一模型和长度下不随 seed 改变，因此不列入此表。完整 CSV 为 [`outputs/stability_v1/summary_multiseed.csv`](outputs/stability_v1/summary_multiseed.csv)。
+- **实验局限与复现记录**：正式实验期间无连续 GPU 遥测采样（锁定状态由跑前查询与低轮间波动间接支持）；仍只测试单特征映射（ELU+1）、单语料和单模型规模。跨 $T$ 的 loss 因训练块数变化（128→64→32→16）不可直接横向比较。多 seed 数量为 3，适合检查当前固定划分下的训练随机性，不构成普适性能保证。
+- **固定划分的多 seed 稳定性实验**：使用句子级 `split_seed=42`，训练 seed 为 `42/43/44`；每个 seed 对 `T=1024–16384` 的 linear 与 SDPA 各训练一次（共 30 组）。下表为稳态吞吐和最佳验证 loss 的均值 ± 样本标准差，完整数据见 [`outputs/stability_v2/summary_multiseed.csv`](outputs/stability_v2/summary_multiseed.csv)。所有运行记录了相同划分 seed；v1 的旧结果保留在 [`outputs/stability_v1/summary_multiseed.csv`](outputs/stability_v1/summary_multiseed.csv)，其划分也随训练 seed 改变，因此仅作探索性历史数据，不与 v2 合并。
 
 | T | SDPA 稳态吞吐 (tokens/s) | Linear 稳态吞吐 (tokens/s) | Linear / SDPA | SDPA 最佳验证 Loss | Linear 最佳验证 Loss |
 |---:|---:|---:|---:|---:|---:|
-| 1024 | 368 418 ± 2 237 | 317 647 ± 3 349 | 0.86× | 4.5503 ± 0.0191 | 4.5375 ± 0.0207 |
-| 2048 | 340 711 ± 979 | 320 020 ± 1 013 | 0.94× | 4.5542 ± 0.0078 | 4.5424 ± 0.0235 |
-| 4096 | 292 279 ± 1 460 | 318 849 ± 950 | 1.09× | 4.5935 ± 0.0154 | 4.5957 ± 0.0117 |
-| 8192 | 234 700 ± 710 | 317 639 ± 262 | 1.35× | 4.6797 ± 0.0152 | 4.6810 ± 0.0242 |
-| 16384 | 169 032 ± 393 | 318 039 ± 2 138 | 1.88× | 4.8313 ± 0.0377 | 4.8040 ± 0.0279 |
+| 1024 | 379 077 ± 3 470 | 331 077 ± 4 436 | 0.87× | 4.5536 ± 0.0023 | 4.5416 ± 0.0030 |
+| 2048 | 351 478 ± 1 479 | 329 501 ± 451 | 0.94× | 4.5419 ± 0.0108 | 4.5289 ± 0.0045 |
+| 4096 | 300 535 ± 1 022 | 326 132 ± 5 177 | 1.09× | 4.6004 ± 0.0142 | 4.6019 ± 0.0025 |
+| 8192 | 240 393 ± 4 110 | 328 203 ± 741 | 1.37× | 4.6781 ± 0.0079 | 4.6854 ± 0.0159 |
+| 16384 | 174 730 ± 37 | 326 643 ± 288 | 1.87× | 4.8233 ± 0.0185 | 4.8125 ± 0.0216 |
 
-跨 seed 结果支持 `T=4096` 是本设置下的吞吐交叉点。`T=1024/2048` 时融合 SDPA 更快；长序列 Linear 的吞吐优势增大。最佳验证 loss 的跨方法差距均不超过约 `0.03`，但训练集更低的最终 loss 与长序列验证 loss 回升说明存在过拟合；不同 seed 使用不同句子级划分，结果只宜作为这三次配对实验的稳定性证据，不应当作普适的统计保证。
+固定划分后，三 seed 结果仍支持 `T=4096` 是本设置下的训练吞吐交叉区间。`T=1024/2048` 时融合 SDPA 更快；长序列 Linear 吞吐优势逐步扩大。最佳验证 loss 的两方法均值差距在各长度都小于 `0.014`。在 `T=8192/16384`，两者最终验证 loss 均高于各自最佳值，长序列训练出现过拟合迹象。需要注意 CUDA SDPA 反向的非确定性提示，以及只有三个训练 seed 的统计限制。
+
+实验运行时，固定划分功能尚在工作区修改中；运行 `metrics.json` 如实记录 `git_commit=0517b28` 且 `git_dirty=true`。该改动只增加并记录独立的 split seed，不改模型或训练算法；对应实现已纳入当前源码，后续提交哈希可用于精确复核。
 
 ### 4. 重复推理基准（7 次测量的中位数）
 
-补充基准覆盖 `T={128,1024,4096,8192,16384}`、decode batch `{1,4}`、两种注意力与 cached/full 模式，共 40 组。每组生成 64 token，通常预热 3 次并重复测量 7 次，报告解码吞吐中位数。`T=16384, batch=4, softmax, full` 因计算耗时较长而单独补测，预热 1 次、正式测量 7 次。最终合并数据见 [`outputs/benchmark_v5_complete.csv`](outputs/benchmark_v5_complete.csv)；该补测期间曾出现 CUDA allocator OOM 警告，但命令正常完成、结果行未标记 OOM，吞吐记录有效。
+补充基准覆盖 `T={128,1024,4096,8192,16384}`、decode batch `{1,4}`、两种注意力与 cached/full 模式，共 40 组。每组生成 64 token，预热 3 次并重复测量 7 次，报告解码吞吐中位数。最终统一预热数据见 [`outputs/benchmark_v5_uniform_warmup.csv`](outputs/benchmark_v5_uniform_warmup.csv)；`T=16384, batch=4, softmax, full` 单独重测后为 `2.23 tok/s`。其余 39 行沿用原 v5 基准，补测行来自提交 `0517b28`；基准与模型实现自原始运行提交 `d72fb03` 起未改变。
 
 | T | Linear cache (B) | SDPA KV cache (B) | 缓存比值 | Linear cached / full (tok/s) | SDPA cached / full (tok/s) |
 |---:|---:|---:|---:|---:|---:|
@@ -240,17 +267,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Inference plot generation failed' }
 | 1024 | 34 816 | 2 226 176 | 63.94× | 1 926 / 1 574 | 3 095 / 3 063 |
 | 4096 | 34 816 | 8 517 632 | 244.65× | 1 942 / 860 | 3 395 / 268 |
 | 8192 | 34 816 | 16 906 240 | 485.59× | 988 / 402 | 3 320 / 66 |
-| 16384 | 34 816 | 33 683 456 | 967.47× | 1 108 / 181 | 1 771 / 2.13 |
+| 16384 | 34 816 | 33 683 456 | 967.47× | 1 108 / 181 | 1 771 / 2.23 |
 
 Linear 缓存大小不随上下文长度变化；在 `T=16384` 时约比 SDPA KV cache 小 `967×`。但解码吞吐并未因此全面领先：这组小模型上，SDPA cached 在所有所列长度都快于 Linear cached。该结果说明递推状态节省缓存空间的优势明确，而实际速度仍受 PyTorch 融合 SDPA 与模型规模等因素影响。v4 的单次数据保留用于历史比较，不与 v5 的重复测量中位数混为同一统计口径。
 
-v5 的缓存字节和解码吞吐曲线见图 5–6：
+统一预热后的 v5 缓存字节和解码吞吐曲线见图 5–6：
 
-![v5 注意力缓存字节对比](docs/results/v5/inference_cache.png)
+![v5 注意力缓存字节对比](docs/results/v5_uniform_warmup/inference_cache.png)
 
-![v5 重复测量解码吞吐对比](docs/results/v5/inference_decode.png)
+![v5 统一预热后的重复测量解码吞吐对比](docs/results/v5_uniform_warmup/inference_decode.png)
 
-- **完整数据与证据归档**：84 组原始配对训练汇总见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv) 与 [`summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)，96 组历史单次推理基准见 [`outputs/benchmark_v4.csv`](outputs/benchmark_v4.csv)，补充三 seed 汇总及 40 组重复推理基准分别见 [`outputs/stability_v1/summary_multiseed.csv`](outputs/stability_v1/summary_multiseed.csv) 和 [`outputs/benchmark_v5_complete.csv`](outputs/benchmark_v5_complete.csv)；原始 JSON 指标与遥测证据包见 [`outputs/formal_v4_paired_evidence.zip`](outputs/formal_v4_paired_evidence.zip)。
+- **完整数据与证据归档**：84 组原始配对训练汇总见 [`docs/results/summary_v4.csv`](docs/results/summary_v4.csv) 与 [`summary_v4_ratios.csv`](docs/results/summary_v4_ratios.csv)，96 组历史单次推理基准见 [`outputs/benchmark_v4.csv`](outputs/benchmark_v4.csv)。v1 探索性多 seed 结果、v2 固定划分多 seed 汇总、v5 统一预热推理数据分别见 [`outputs/stability_v1/summary_multiseed.csv`](outputs/stability_v1/summary_multiseed.csv)、[`outputs/stability_v2/summary_multiseed.csv`](outputs/stability_v2/summary_multiseed.csv) 和 [`outputs/benchmark_v5_uniform_warmup.csv`](outputs/benchmark_v5_uniform_warmup.csv)；原始 v5 合并表 [`outputs/benchmark_v5_complete.csv`](outputs/benchmark_v5_complete.csv) 保留作历史记录。v4 原始指标与遥测证据包见 [`outputs/formal_v4_paired_evidence.zip`](outputs/formal_v4_paired_evidence.zip)。
 
 ---
 

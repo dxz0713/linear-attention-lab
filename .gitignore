@@ -19,6 +19,10 @@ outputs/*
 !outputs/stability_v1/
 outputs/stability_v1/*
 !outputs/stability_v1/summary_multiseed.csv
+!outputs/stability_v2/
+outputs/stability_v2/*
+!outputs/stability_v2/summary_multiseed.csv
+!outputs/benchmark_v5_uniform_warmup.csv
 data/cache/
 data/*.cache
 *.cache

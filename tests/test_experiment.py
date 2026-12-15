@@ -253,7 +253,8 @@ def test_full_matrix_records_everything(tmp_path):
     for row in results:
         assert set(REQUIRED_METRIC_FIELDS) <= set(row), sorted(set(REQUIRED_METRIC_FIELDS) - set(row))
         assert row["smoke"] is False and row["max_batches"] == 1 and row["epochs"] == 2
-        assert row["seed"] == 42 and row["batch_size"] == 16 and row["device"] == "cpu"
+        assert row["seed"] == 42 and row["split_seed"] == 42
+        assert row["batch_size"] == 16 and row["device"] == "cpu"
         assert row["device_name"] == "CPU" and row["torch_version"] == torch.__version__
         assert row["deterministic"] is True
         assert isinstance(row["git_commit"], (str, type(None)))
@@ -276,6 +277,15 @@ def test_full_matrix_records_everything(tmp_path):
         assert len(history) == 2 and history[-1]["val_loss"] == row["final_val_loss"]
         samples = (run_dir / "samples.txt").read_text(encoding="utf-8")
         assert samples.count("prompt: deep learning") == 1
+
+
+def test_training_seed_is_independent_from_split_seed(tmp_path):
+    results = run_matrix(tmp_path, "--seed", "43", "--split-seed", "42")
+    assert {row["seed"] for row in results} == {43}
+    assert {row["split_seed"] for row in results} == {42}
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert summary["seed"] == 43
+    assert summary["split_seed"] == 42
 
 
 def test_summary_csv_and_figures(tmp_path):
@@ -481,7 +491,8 @@ def test_multiseed_summary_reports_mean_and_std(tmp_path):
                 run_dir = tmp_path / f"s{seed}" / f"{attention}_T{length}"
                 run_dir.mkdir(parents=True)
                 (run_dir / "metrics.json").write_text(json.dumps({
-                    "attention": attention, "max_length": length, "seed": seed, "smoke": False,
+                    "attention": attention, "max_length": length, "seed": seed, "split_seed": 42,
+                    "smoke": False,
                     "max_batches": None, "epochs": 20, "batch_size": batch_size,
                     "final_train_loss": 1.0, "final_val_loss": 9.0,
                     "best_val_loss": values["best_val_loss"][index],
@@ -495,6 +506,7 @@ def test_multiseed_summary_reports_mean_and_std(tmp_path):
     softmax = rows[0]
     assert softmax["attention"] == "softmax" and softmax["n_seeds"] == "3"
     assert softmax["seeds"] == "42 43 44"
+    assert softmax["split_seed"] == "42"
     assert float(softmax["best_val_loss_mean"]) == pytest.approx(5.0)
     assert float(softmax["best_val_loss_std"]) == pytest.approx(1.0)  # 样本标准差（ddof=1）
     assert float(softmax["steady_state_tokens_per_second_mean"]) == pytest.approx(200.0)
@@ -505,12 +517,17 @@ def test_multiseed_summary_reports_mean_and_std(tmp_path):
     (tmp_path / "s42" / "softmax_T64" / "metrics.json").write_text(json.dumps(mixed), encoding="utf-8")
     with pytest.raises(ValueError, match="different batch_size at T=64"):
         write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms2.csv")
-    # 混入不同 epochs 的运行要拒绝，避免把 smoke 与正式运行统计在一起。
     mixed["batch_size"] = 16
+    mixed["split_seed"] = 43
+    (tmp_path / "s42" / "softmax_T64" / "metrics.json").write_text(json.dumps(mixed), encoding="utf-8")
+    with pytest.raises(ValueError, match="different split_seed"):
+        write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms3.csv")
+    # 混入不同 epochs 的运行要拒绝，避免把 smoke 与正式运行统计在一起。
+    mixed["split_seed"] = 42
     mixed["epochs"] = 2
     (tmp_path / "s42" / "softmax_T64" / "metrics.json").write_text(json.dumps(mixed), encoding="utf-8")
     with pytest.raises(ValueError, match="different epochs"):
-        write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms3.csv")
+        write_multiseed_summary([tmp_path / f"s{seed}" for seed in seeds], tmp_path / "ms4.csv")
 
 
 def test_adaptive_block_count_keeps_repeats_one_for_long_sequences():

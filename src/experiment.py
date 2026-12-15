@@ -99,7 +99,7 @@ COMPARISON_FIGURE = "comparison_curves.png"
 
 # 每组运行的 metrics.json 必须包含的字段（逐字段由测试检查）。
 REQUIRED_METRIC_FIELDS = (
-    "attention", "max_length", "seed", "smoke", "max_batches", "epochs", "batch_size",
+    "attention", "max_length", "seed", "split_seed", "smoke", "max_batches", "epochs", "batch_size",
     "device", "device_name", "torch_version", "cuda_version", "python_version",
     "git_commit", "git_dirty", "timestamp", "final_train_loss", "final_val_loss", "best_val_loss",
     "mean_tokens_per_second", "steady_state_tokens_per_second", "peak_memory_bytes",
@@ -107,7 +107,7 @@ REQUIRED_METRIC_FIELDS = (
 )
 # summary.csv 的列（即关键指标）。
 SUMMARY_COLUMNS = (
-    "attention", "max_length", "seed", "smoke", "max_batches", "epochs", "batch_size",
+    "attention", "max_length", "seed", "split_seed", "smoke", "max_batches", "epochs", "batch_size",
     "device", "device_name", "torch_version", "cuda_version", "python_version",
     "git_commit", "git_dirty", "timestamp", "final_train_loss", "final_val_loss", "best_val_loss",
     "mean_tokens_per_second", "steady_state_tokens_per_second", "peak_memory_bytes",
@@ -166,6 +166,7 @@ def run_experiment(
     *,
     lengths: Sequence[int] = DEFAULT_LENGTHS,
     seed: int = DEFAULT_SEED,
+    split_seed: int | None = None,
     epochs: int = DEFAULT_EPOCHS,
     batch_size: int = DEFAULT_BATCH_SIZE,
     max_batches: int | None = None,
@@ -192,6 +193,7 @@ def run_experiment(
     """
 
     lengths = validate_lengths(lengths)
+    effective_split_seed = seed if split_seed is None else split_seed
     hyper = {**DEFAULT_HYPERPARAMS, **dict(hyperparams or {})}
     emit = log if log is not None else (lambda message: None)
     planned = [
@@ -208,7 +210,8 @@ def run_experiment(
     resolved_device = choose_device(str(device))
     emit(
         f"experiment: lengths={list(lengths)}; attentions={list(ATTENTIONS)}; device={resolved_device}; "
-        f"seed={seed}; epochs={epochs}; batch_size={batch_size}; max_batches={max_batches}; smoke={smoke}"
+        f"seed={seed}; split_seed={effective_split_seed}; epochs={epochs}; batch_size={batch_size}; "
+        f"max_batches={max_batches}; smoke={smoke}"
     )
 
     results: list[dict[str, Any]] = []
@@ -218,7 +221,7 @@ def run_experiment(
         # 正式运行要求 repeats == 1：验证块里不能再出现为凑块数而重复的文本；
         # 长 T 下块数按可用 token 自动减少（4096 → 训练 64 块），断言不关闭。
         dataset = build_dataset(
-            corpus, length, seed=seed, smoke=smoke, require_unique_blocks=not smoke,
+            corpus, length, seed=effective_split_seed, smoke=smoke, require_unique_blocks=not smoke,
             train_blocks=train_blocks, val_blocks=val_blocks,
         )
         if batch != batch_size:
@@ -250,6 +253,7 @@ def run_experiment(
             )
             metrics = {
                 **metrics,
+                "split_seed": effective_split_seed,
                 "smoke": bool(smoke),
                 "corpus": str(corpus),
                 "train_sentences": len(dataset.train_sentences),
@@ -272,7 +276,8 @@ def run_experiment(
                 save_checkpoint(
                     run_dir / "checkpoint.pt", model, dataset.vocab.itos,
                     {
-                        "attention": attention, "max_length": length, "seed": seed, "epochs": epochs,
+                        "attention": attention, "max_length": length, "seed": seed,
+                        "split_seed": effective_split_seed, "epochs": epochs,
                         "batch_size": batch_size, "max_batches": max_batches, "smoke": smoke, **hyper,
                     },
                 )
@@ -348,8 +353,9 @@ def write_multiseed_summary(
 ) -> Path:
     """把多个 seed 的独立实验目录汇总成 ``(注意力, T)`` 的均值 ± 标准差表。
 
-    每个 ``output_dirs[i]`` 是一次完整矩阵运行的输出目录（通常对应一个 seed）。统计量用样本标准差
-    （``ddof=1``，n=3 时除以 2）；只有 1 个 seed 时标准差留空。所有 run 的 epochs /
+    每个 ``output_dirs[i]`` 是一次完整矩阵运行的输出目录（通常对应一个训练 seed）。
+    汇总前要求所有 run 使用相同的数据划分 seed，避免将划分变化混入训练随机性。
+    统计量用样本标准差（``ddof=1``）；只有 1 个 seed 时标准差留空。所有 run 的 epochs /
     max_batches 必须一致；同一序列长度下的 batch_size 必须一致。不同长度可以使用不同
     batch_size，以支持按序列长度自适应 batch 的正式实验。
     """
@@ -363,6 +369,16 @@ def write_multiseed_summary(
         values = {row.get(field) for row in rows}
         if len(values) != 1:
             raise ValueError(f"cannot aggregate runs with different {field}: {sorted(map(str, values))}")
+    split_seeds = {
+        row.get("split_seed") if row.get("split_seed") is not None else row.get("seed")
+        for row in rows
+    }
+    if len(split_seeds) != 1:
+        raise ValueError(
+            "cannot aggregate runs with different split_seed: "
+            f"{sorted(map(str, split_seeds))}"
+        )
+    split_seed = next(iter(split_seeds))
     for length in {int(row["max_length"]) for row in rows}:
         values = {row.get("batch_size") for row in rows if int(row["max_length"]) == length}
         if len(values) != 1:
@@ -385,7 +401,7 @@ def write_multiseed_summary(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     columns = (
-        "attention", "max_length", "n_seeds", "seeds",
+        "attention", "max_length", "n_seeds", "seeds", "split_seed",
         "final_train_loss_mean", "final_train_loss_std",
         "final_val_loss_mean", "final_val_loss_std",
         "best_val_loss_mean", "best_val_loss_std",
@@ -402,6 +418,7 @@ def write_multiseed_summary(
                 "max_length": length,
                 "n_seeds": len(runs),
                 "seeds": " ".join(str(row["seed"]) for row in runs),
+                "split_seed": split_seed,
             }
             for field in ("final_train_loss", "final_val_loss", "best_val_loss",
                           "steady_state_tokens_per_second", "peak_memory_mib"):
@@ -450,13 +467,18 @@ def write_summary(
 ) -> Path:
     """写 ``summary.json`` 与 ``summary.csv``（每行一组，列为关键指标），返回 CSV 路径。
 
-    ``smoke`` / ``max_batches`` / ``seed`` 未显式给出时从运行记录推断：全部一致则写该值，混合则写 null。
+    ``smoke`` / ``max_batches`` / ``seed`` / ``split_seed`` 未显式给出时从运行记录推断：
+    全部一致则写该值，混合则写 null。
     """
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     ordered = _ordered(results)
     seed = _uniform([row.get("seed") for row in ordered])
+    split_seed = _uniform([
+        row.get("split_seed") if row.get("split_seed") is not None else row.get("seed")
+        for row in ordered
+    ])
     if smoke is None:
         smoke = _uniform([row.get("smoke") for row in ordered])
     if max_batches is None:
@@ -469,6 +491,7 @@ def write_summary(
                 else sorted({int(r["max_length"]) for r in ordered}),
                 "attentions": list(ATTENTIONS),
                 "seed": seed,
+                "split_seed": split_seed,
                 "smoke": smoke,
                 "max_batches": max_batches,
                 "runs": ordered,

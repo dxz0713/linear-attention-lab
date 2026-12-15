@@ -51,7 +51,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Linear Attention 复现 - 对照实验（序列长度 × 注意力类型）"
     )
     parser.add_argument("--output-dir", type=str, default="outputs/experiment", help="输出根目录")
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="随机种子（所有组相同）")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
+                        help="训练随机种子（初始化与每轮块顺序；所有组相同）")
+    parser.add_argument("--split-seed", type=int, default=None,
+                        help="句子级数据划分 seed（默认与 --seed 相同）")
     # --plot-only 用 --lengths 过滤已有结果，因此默认 None（不筛选）；正式运行在 main 中回退到 DEFAULT_LENGTHS。
     parser.add_argument("--lengths", type=int, nargs="+", default=None,
                         help="序列长度 T 列表（默认 128 256 512 1024；每个长度跑 softmax 与 linear 各一次）")
@@ -174,6 +177,7 @@ def main(argv: list[str] | None = None) -> list[dict]:
         args.output_dir,
         lengths=args.lengths or DEFAULT_LENGTHS,
         seed=args.seed,
+        split_seed=args.split_seed,
         epochs=args.epochs,
         batch_size=args.batch_size,
         max_batches=args.max_batches,
