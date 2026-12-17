@@ -73,7 +73,7 @@ y = kernel(q, k, v, key_mask=valid, query_mask=valid)
 
 设特征维 D、value 维 Dv 固定，非因果和因果计算量均为 $O(NHTDD_v)$，未构造完整的 $T\times T$ 注意力矩阵。非因果额外聚合状态为 $O(NHDD_v)$，另需保存输入、特征与输出。
 
-块大小记为 $C$。块内矩阵占用 $O(NHTC)$，块级前缀状态占用 $O(NH\lceil T/C\rceil (DD_v + D))$。训练由 PyTorch autograd 反传。缓存解码每层保存 $O(NH(DD_v + D))$ 的注意力状态。RTX 4060 的实测按 [README 验收命令](../README.md#rtx-4060-模型优化验收)运行。
+块大小记为 $C$。块内矩阵占用 $O(NHTC)$，块级前缀状态占用 $O(NH\lceil T/C\rceil (DD_v + D))$。训练由 PyTorch autograd 反传。缓存解码每层保存 $O(NH(DD_v + D))$ 的注意力状态。RTX 4060 的实测与复现命令见 [README 运行命令](../README.md#三环境依赖与运行命令)。
 
 ## 验证记录
 
